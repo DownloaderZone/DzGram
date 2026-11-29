@@ -774,6 +774,41 @@ class Message(Object, Update):
         business_connection_id: str = None,
         raw_reply_to_message: raw.base.Message = None
     ):
+        raw_message = message
+        is_ephemeral = isinstance(message, raw.types.EphemeralMessage)
+
+        if is_ephemeral:
+            # Ephemeral messages are a distinct TL type: normalize them to a
+            # regular raw message so the parsing branches below can handle them.
+            message = raw.types.Message(
+                id=message.id,
+                peer_id=message.peer_id or raw.types.PeerUser(user_id=message.receiver_id),
+                from_id=message.from_id,
+                date=message.date,
+                message=message.message,
+                out=message.out,
+                noforwards=message.noforwards,
+                invert_media=message.invert_media,
+                reply_to=message.reply_to,
+                media=message.media,
+                reply_markup=message.reply_markup,
+                entities=message.entities or [],
+                rich_message=message.rich_message
+            )
+
+            # The response to an ephemeral send may not include the peers, so
+            # make sure the chat can still be built from its raw id.
+            users = dict(users)
+            chats = dict(chats)
+
+            for peer in (message.peer_id, message.from_id):
+                if isinstance(peer, raw.types.PeerUser):
+                    users.setdefault(peer.user_id, raw.types.UserEmpty(id=peer.user_id))
+                elif isinstance(peer, raw.types.PeerChat):
+                    chats.setdefault(peer.chat_id, peer.chat_id)
+                elif isinstance(peer, raw.types.PeerChannel):
+                    chats.setdefault(peer.channel_id, peer.channel_id)
+
         peer_id = utils.get_raw_peer_id(message.peer_id)
 
         if isinstance(message, raw.types.MessageEmpty):
@@ -1634,6 +1669,10 @@ class Message(Object, Update):
                 except MessageIdsEmpty:
                     pass
 
+        if is_ephemeral and raw_message.top_msg_id:
+            parsed_message.message_thread_id = raw_message.top_msg_id
+            parsed_message.is_topic_message = True
+
         if business_connection_id:
             parsed_message.business_connection_id = business_connection_id
         if raw_reply_to_message:
@@ -1653,10 +1692,12 @@ class Message(Object, Update):
                 users, chats
             )
 
-        if not parsed_message.poll:  # Do not cache poll messages
+        # Do not cache poll messages or ephemeral messages (the latter are
+        # per-receiver and may reuse regular message ids)
+        if not parsed_message.poll and not is_ephemeral:
             client.message_cache[(parsed_message.chat.id, parsed_message.id)] = parsed_message
 
-        parsed_message._raw = message
+        parsed_message._raw = raw_message
 
         return parsed_message
 
