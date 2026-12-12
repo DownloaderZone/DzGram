@@ -130,10 +130,10 @@ def test_layer_234_wire_roundtrip(value):
     assert buffer.tell() == len(encoded)
 
 
-def test_get_share_theme_removed_from_schema():
-    # Layer 234 dropped messages.getShareTheme; the theme now comes with
-    # channelFull/userFull instead.
-    assert not hasattr(raw.functions.messages, "GetShareTheme")
+def test_get_share_theme_uses_full_info():
+    # The preview extract re-adds messages.getShareTheme#761b1c73, but live
+    # layer 234 answers INPUT_METHOD_INVALID for that id, so the high-level
+    # helper keeps reading the theme from the full channel/user info.
     assert "share_theme" in raw.types.ChannelFull.__slots__
     assert "share_theme" in raw.types.UserFull.__slots__
 

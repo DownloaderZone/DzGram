@@ -162,13 +162,31 @@ Connection counts can be tuned before starting your client:
 
 ### API layer
 
-DzGram 2.3.42 targets Telegram layer 234. The update syncs the schema with
-the latest [TGScheme](https://github.com/TGScheme/Schema) extract (cross-checked
-against Kurigram and TDLib): on-chain star gift sales and offers, AI compose
-chat styles, forum topics in dialogs and update differences, bot invites and
-the transcription model descriptor. `messages.getShareTheme` was removed by
-Telegram; `get_share_theme` now reads the theme from the full channel/user
-info instead.
+DzGram 2.3.43 targets Telegram layer 234. Production only accepts layer 234
+(users and bots); layers 235-238 answer `CONNECTION_LAYER_INVALID`, so the newer
+schema is merged under the last accepted layer number. The schema is synced with
+the latest [TGScheme](https://github.com/TGScheme/Schema) layer 237 preview
+extract (cross-checked against Kurigram): Feed/for-you posts, interest
+categories, feed settings and hidden channels, SIM-bind account methods and
+diagnostics, bot profile widgets, wallet staking, voice call models, grouped
+page blocks, merged resale gift listings, and `reportNotSpam`.
+
+Wire compatibility is deliberate: constructors Telegram already sends or returns
+at layer 234 keep their previous ids (`userFull`, `messages.sponsoredMessages`,
+`inputMessageReadMetric`, `channels.joinChannel`, `feed.feedMessages`,
+`feed.feedMessagesNotModified`, `feed.getFeed`), because a constructor id is a
+hash of its field list and the server cannot send the new layout under the old
+id. Purely additive optional flag bits (`dialog.spam`, `peerSettings.spam`,
+`starGift.new`, `authorization.sim_bind_primary`, `feed.getForYou.refresh`) are
+merged since they do not change the payload.
+
+Bot settings now use the real `bots.setBotSettings` RPC via
+`set_bot_settings`. The previous `get_my_settings`/`set_my_settings`/
+`get_bot_full_info` helpers and their `BotSettings`/`BotFullInfo` raw types were
+invented constructors that Telegram rejects with `INPUT_METHOD_INVALID`; they
+have been removed. `messages.getShareTheme` is present in the preview extract but
+still rejected by production, so `get_share_theme` keeps reading the theme from
+the full channel/user info.
 
 It also validates and normalises local photo uploads, converting unsupported
 image formats (for example GIF) and heavy lossless PNGs to JPEG when Pillow is

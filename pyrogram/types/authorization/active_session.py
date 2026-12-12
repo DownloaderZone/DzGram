@@ -74,6 +74,9 @@ class ActiveSession(Object):
         is_unconfirmed (``bool``):
             True, if the session wasn't confirmed from another session.
 
+        is_sim_bind_primary (``bool``, *optional*):
+            True, if this session is the primary SIM-bound session.
+
         can_accept_secret_chats (``bool``):
             True, if incoming secret chats can be accepted by the session.
 
@@ -104,6 +107,7 @@ class ActiveSession(Object):
         is_current: bool = None,
         is_password_pending: bool = None,
         is_unconfirmed: bool = None,
+        is_sim_bind_primary: bool = None,
         can_accept_secret_chats: bool = None,
         can_accept_calls: bool = None,
         is_official_application: bool = None
@@ -125,6 +129,7 @@ class ActiveSession(Object):
         self.is_current = is_current
         self.is_password_pending = is_password_pending
         self.is_unconfirmed = is_unconfirmed
+        self.is_sim_bind_primary = is_sim_bind_primary
         self.can_accept_secret_chats = can_accept_secret_chats
         self.can_accept_calls = can_accept_calls
         self.is_official_application = is_official_application
@@ -151,6 +156,7 @@ class ActiveSession(Object):
             is_current=getattr(session, "current", None),
             is_password_pending=getattr(session, "password_pending", None),
             is_unconfirmed=getattr(session, "unconfirmed", None),
+            is_sim_bind_primary=getattr(session, "sim_bind_primary", None),
             can_accept_secret_chats=not getattr(session, "encrypted_requests_disabled", False),
             can_accept_calls=not getattr(session, "call_requests_disabled", False),
             is_official_application=getattr(session, "official_app", None)
