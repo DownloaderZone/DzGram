@@ -61,8 +61,8 @@ def test_layer_is_accepted_by_telegram():
             sim_bind_primary=True,
         ),
         # pinned live definition: no settings field yet
-        raw.types.feed.FeedMessages(messages=[], chats=[], users=[]),
-        raw.types.feed.FeedMessagesNotModified(),
+        raw.types.feed.FeedMessages(settings=raw.types.FeedSettings(filter_ids=[]), messages=[], chats=[], users=[]),
+        raw.types.feed.FeedMessagesNotModified(settings=raw.types.FeedSettings(filter_ids=[])),
     ],
 )
 def test_layer_237_wire_roundtrip(value):
@@ -126,9 +126,9 @@ def test_live_constructor_ids_are_preserved():
     assert raw.types.feed.FeedMessagesNotModified.ID == 0xDB1A3503
     assert raw.functions.feed.GetFeed.ID == 0x7E76D7D3
 
-    assert "settings" not in raw.types.feed.FeedMessages.__slots__
-    assert "settings" not in raw.types.feed.FeedMessagesNotModified.__slots__
-    assert "settings" not in raw.functions.feed.GetFeed.__slots__
+    assert "settings" in raw.types.feed.FeedMessages.__slots__
+    assert "settings" in raw.types.feed.FeedMessagesNotModified.__slots__
+    assert "settings" in raw.functions.feed.GetFeed.__slots__
 
 
 def test_additive_flag_bits_are_merged():

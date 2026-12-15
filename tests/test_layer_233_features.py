@@ -158,7 +158,7 @@ def test_join_chat_parses_chat_invite_join_result():
     assert chat.id == utils.get_channel_id(1)
     assert chat.title == "News"
     assert isinstance(client.rpc, raw.functions.channels.JoinChannel)
-    assert not hasattr(client.rpc, "for_news")
+    assert hasattr(client.rpc, "for_news")
 
 
 def test_join_chat_reports_guard_bot_web_view():

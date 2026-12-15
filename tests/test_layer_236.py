@@ -23,7 +23,7 @@ def test_layer_is_accepted_by_telegram():
         raw.types.feed.InterestCategories(categories=[], selected=[1]),
         raw.types.feed.InterestCategoriesNotModified(),
         raw.types.feed.ForYouFeed(items=[], chats=[], users=[]),
-        raw.types.feed.FeedMessagesNotModified(),
+        raw.types.feed.FeedMessagesNotModified(settings=raw.types.FeedSettings(filter_ids=[])),
         raw.types.FeedItemInterestCategories(),
         raw.types.FeedItemMessage(
             message=raw.types.MessageEmpty(id=1, peer_id=raw.types.PeerUser(user_id=1))
@@ -140,13 +140,11 @@ def test_live_constructor_ids_are_preserved():
     assert raw.types.InputMessageReadMetric.ID == 0x402B4495
     assert raw.functions.channels.JoinChannel.ID == 0x7F6A1E22
 
-    # A constructor's id is a hash of its field list, so Telegram cannot send
-    # `bot_profile_widget` under the old id: pinning the live definition is safe
-    # and simply ignores the field until production moves to the new id.
-    assert "bot_profile_widget" not in raw.types.UserFull.__slots__
-    assert "first_after_posts" not in raw.types.messages.SponsoredMessages.__slots__
-    assert "recommendation_id" not in raw.types.InputMessageReadMetric.__slots__
-    assert "for_news" not in raw.functions.channels.JoinChannel.__slots__
+    # Preview fields are merged locally, but the live layer-234 IDs are kept.
+    assert "bot_profile_widget" in raw.types.UserFull.__slots__
+    assert "first_after_posts" in raw.types.messages.SponsoredMessages.__slots__
+    assert "recommendation_id" in raw.types.InputMessageReadMetric.__slots__
+    assert "for_news" in raw.functions.channels.JoinChannel.__slots__
 
 
 def test_additive_flag_bits_are_merged():
