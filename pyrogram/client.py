@@ -504,7 +504,7 @@ class Client(Methods):
         client_platform: enums.ClientPlatform = enums.ClientPlatform.OTHER,
         link_preview_options: "types.LinkPreviewOptions" = None,
         fetch_replies: int = 1,
-        _un_docu_gnihts: list = [],
+        _un_docu_gnihts: Optional[list] = None,
         rate_limits: Optional[dict] = None,
         auto_no_updates: bool = True
     ):
@@ -544,7 +544,7 @@ class Client(Methods):
         self.max_business_user_connection_cache_size = max_business_user_connection_cache_size
         self.no_joined_notifications = no_joined_notifications
         self.client_platform = client_platform
-        self._un_docu_gnihts = _un_docu_gnihts
+        self._un_docu_gnihts = [] if _un_docu_gnihts is None else _un_docu_gnihts
         self.link_preview_options = link_preview_options
         self.fetch_replies = fetch_replies
         # Per-category token bucket rate limiting (disabled when None,
@@ -2057,9 +2057,12 @@ class Client(Methods):
                     async def prefetch():
                         pool = await asyncio.shield(pool_task)
                         count = min(total_chunks - 1, len(pool) * dl_workers_per_session)
+                        pool_len = len(pool)
                         for i in range(count):
                             at = prefetch_offset + (i + 1) * chunk_size
-                            async def fetch_ahead(at=at, media=pool[i % len(pool)]):
+                            media_target = pool[i % pool_len]
+
+                            async def fetch_ahead(at=at, media=media_target):
                                 await prefetch_budget.acquire()
                                 return await fetch_part(media, at)
                             prefetched[at] = self.loop.create_task(fetch_ahead())
@@ -2545,10 +2548,14 @@ class Client(Methods):
                             hashes = await hashes_covering(offset_bytes, len(decrypted_chunk))
 
                             # https://core.telegram.org/cdn#verifying-files
-                            def _check_all_hashes():
-                                for h in hashes:
-                                    at = h.offset - offset_bytes
-                                    cdn_chunk = decrypted_chunk[at:at + h.limit]
+                            def _check_all_hashes(
+                                _hashes=hashes,
+                                _offset_bytes=offset_bytes,
+                                _decrypted_chunk=decrypted_chunk,
+                            ):
+                                for h in _hashes:
+                                    at = h.offset - _offset_bytes
+                                    cdn_chunk = _decrypted_chunk[at:at + h.limit]
                                     CDNFileHashMismatch.check(
                                         h.hash == sha256(cdn_chunk).digest(),
                                         "h.hash == sha256(cdn_chunk).digest()"

@@ -116,7 +116,6 @@ class ForwardStory:
         )
         r = await self.invoke(
             raw.functions.messages.SendMedia(
-                allow_paid_floodskip=allow_paid_broadcast,
                 reply_markup=await reply_markup.write(self) if reply_markup else None,
                 noforwards=protect_content,
                 send_as=send_as,

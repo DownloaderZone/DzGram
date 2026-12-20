@@ -24,9 +24,11 @@ from .disconnect import Disconnect
 from .get_active_sessions import GetActiveSessions
 from .get_option import GetOption
 from .get_password_hint import GetPasswordHint
+from .get_sim_bind_state import GetSimBindState
 from .initialize import Initialize
 from .log_out import LogOut
 from .recover_password import RecoverPassword
+from .report_sim_state import ReportSimState
 from .resend_code import ResendCode
 from .send_code import SendCode
 from .send_recovery_code import SendRecoveryCode
@@ -46,9 +48,11 @@ class Auth(
     GetActiveSessions,
     GetOption,
     GetPasswordHint,
+    GetSimBindState,
     Initialize,
     LogOut,
     RecoverPassword,
+    ReportSimState,
     ResendCode,
     SendCode,
     SendRecoveryCode,

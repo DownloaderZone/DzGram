@@ -130,7 +130,6 @@ class SendSharedWidget:
                 random_id=self.rnd_id(),
                 silent=disable_notification or None,
                 noforwards=protect_content,
-                allow_paid_floodskip=allow_paid_broadcast,
                 reply_to=reply_to,
                 reply_markup=await reply_markup.write(self) if reply_markup else None,
                 invert_media=show_caption_above_media,

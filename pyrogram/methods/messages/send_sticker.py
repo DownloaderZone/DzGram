@@ -228,7 +228,6 @@ class SendSticker:
                 
 
                 noforwards=protect_content,
-                allow_paid_floodskip=allow_paid_broadcast,
                 allow_paid_stars=paid_message_star_count,
 
 

@@ -341,7 +341,6 @@ class SendPaidMedia:
             schedule_date=utils.datetime_to_timestamp(schedule_date),
             reply_markup=await reply_markup.write(self) if reply_markup else None,
             noforwards=protect_content,
-            allow_paid_floodskip=allow_paid_broadcast,
             allow_paid_stars=paid_message_star_count,
             invert_media=show_caption_above_media,
             **await utils.parse_text_entities(self, caption, parse_mode, caption_entities)

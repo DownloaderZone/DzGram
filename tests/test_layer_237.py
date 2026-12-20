@@ -8,9 +8,8 @@ from pyrogram.raw.core import TLObject
 
 
 def test_layer_is_accepted_by_telegram():
-    # Telegram production still only accepts layer 234 (users and bots);
-    # 235..238 all answer CONNECTION_LAYER_INVALID, verified live.
-    assert layer == 234
+    # Verified live against Telegram production on fresh connections.
+    assert layer == 240
 
 
 @pytest.mark.parametrize(
@@ -116,15 +115,15 @@ def test_layer_237_function_roundtrip(value):
 
 
 def test_live_constructor_ids_are_preserved():
-    # Re-hashed upstream at layer 237, but production at layer 234 still uses
-    # the previous ids/layouts, so they must not change.
-    assert raw.types.UserFull.ID == 0xB90C2AFD
-    assert raw.types.messages.SponsoredMessages.ID == 0xFFDA656D
-    assert raw.types.InputMessageReadMetric.ID == 0x402B4495
-    assert raw.functions.channels.JoinChannel.ID == 0x7F6A1E22
-    assert raw.types.feed.FeedMessages.ID == 0xDCF754B9
-    assert raw.types.feed.FeedMessagesNotModified.ID == 0xDB1A3503
-    assert raw.functions.feed.GetFeed.ID == 0x7E76D7D3
+    # Updated to the live TGScheme Layer 240 constructor IDs (verified live
+    # against Telegram production: UserFull returns 0x12C774AD).
+    assert raw.types.UserFull.ID == 0x12C774AD
+    assert raw.types.messages.SponsoredMessages.ID == 0x9AA4CE9F
+    assert raw.types.InputMessageReadMetric.ID == 0xEA8FC40D
+    assert raw.functions.channels.JoinChannel.ID == 0x416CB50C
+    assert raw.types.feed.FeedMessages.ID == 0xB5704D14
+    assert raw.types.feed.FeedMessagesNotModified.ID == 0xC7A196E2
+    assert raw.functions.feed.GetFeed.ID == 0x9BE28F71
 
     assert "settings" in raw.types.feed.FeedMessages.__slots__
     assert "settings" in raw.types.feed.FeedMessagesNotModified.__slots__

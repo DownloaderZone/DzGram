@@ -26,6 +26,7 @@ from .communities import Communities
 from .contacts import Contacts
 from .decorators import Decorators
 from .ephemeral import Ephemeral
+from .feed import Feed
 from .folders import Folders
 from .invite_links import InviteLinks
 from .messages import Messages
@@ -50,6 +51,7 @@ class Methods(
     Communities,
     Contacts,
     Ephemeral,
+    Feed,
     Folders,
     InviteLinks,
     Messages,

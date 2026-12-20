@@ -70,6 +70,7 @@ from .remove_profile_audio import RemoveProfileAudio
 from .set_profile_audio_position import SetProfileAudioPosition
 from .get_forum_topics_by_id import GetForumTopicsByID
 from .create_forum_topic import CreateForumTopic
+from .edit_channel_news import EditChannelNews
 from .get_forum_topics import GetForumTopics
 
 
@@ -127,6 +128,7 @@ class Chats(
     SetProfileAudioPosition,
     GetForumTopicsByID,
     CreateForumTopic,
+    EditChannelNews,
     GetForumTopics,
 ):
     pass

@@ -8,10 +8,8 @@ from pyrogram.raw.core import TLObject
 
 
 def test_layer_is_accepted_by_telegram():
-    # Telegram production only accepts layer 234 for both users and bots
-    # (verified live: 235..240 all answer CONNECTION_LAYER_INVALID), so the
-    # newer constructors ship under the last accepted layer number.
-    assert layer == 234
+    # Verified live against Telegram production on fresh connections.
+    assert layer == 240
 
 
 @pytest.mark.parametrize(
@@ -133,14 +131,13 @@ def test_layer_236_function_roundtrip(value):
 
 
 def test_live_constructor_ids_are_preserved():
-    # These constructors were re-hashed upstream, but production at layer 234
-    # still sends/returns the previous ids, so they must not change.
-    assert raw.types.UserFull.ID == 0xB90C2AFD
-    assert raw.types.messages.SponsoredMessages.ID == 0xFFDA656D
-    assert raw.types.InputMessageReadMetric.ID == 0x402B4495
-    assert raw.functions.channels.JoinChannel.ID == 0x7F6A1E22
+    # Updated to the live TGScheme Layer 240 constructor IDs (verified live
+    # against Telegram production: UserFull returns 0x12C774AD).
+    assert raw.types.UserFull.ID == 0x12C774AD
+    assert raw.types.messages.SponsoredMessages.ID == 0x9AA4CE9F
+    assert raw.types.InputMessageReadMetric.ID == 0xEA8FC40D
+    assert raw.functions.channels.JoinChannel.ID == 0x416CB50C
 
-    # Preview fields are merged locally, but the live layer-234 IDs are kept.
     assert "bot_profile_widget" in raw.types.UserFull.__slots__
     assert "first_after_posts" in raw.types.messages.SponsoredMessages.__slots__
     assert "recommendation_id" in raw.types.InputMessageReadMetric.__slots__

@@ -51,6 +51,7 @@ from .get_stats_url import GetStatsUrl
 from .get_web_view_result import GetWebViewResult
 from .get_widget_public_data import GetWidgetPublicData
 from .read_chat_history import ReadChatHistory
+from .report_not_spam import ReportNotSpam
 from .retract_vote import RetractVote
 from .search_global import SearchGlobal
 from .search_global_count import SearchGlobalCount
@@ -138,6 +139,7 @@ class Messages(
     GetWebViewResult,
     GetWidgetPublicData,
     ReadChatHistory,
+    ReportNotSpam,
     RetractVote,
     SearchGlobal,
     SearchGlobalCount,
