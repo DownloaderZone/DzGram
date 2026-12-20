@@ -27,6 +27,7 @@ import platform
 import re
 import shutil
 import sys
+import threading
 import time
 import weakref
 from concurrent.futures.thread import ThreadPoolExecutor
@@ -173,14 +174,15 @@ def _find_file_reference(message, media_id: int) -> Optional[bytes]:
 
 
 _pwrite = getattr(os, "pwrite", None)
+_write_at_lock = threading.Lock()
 
 
 def write_at(fd: int, data: bytes, offset: int) -> None:
     """Write *data* at *offset* without disturbing the file position.
 
     ``os.pwrite`` is POSIX-only. On Windows the seek and the write are two
-    syscalls with no await between them, so concurrent download workers on the
-    event loop cannot interleave.
+    syscalls, so guard them with a lock because concurrent download workers
+    call ``write_at`` from executor threads.
     """
     view = memoryview(data)
 
@@ -191,10 +193,11 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
             offset += written
         return
 
-    os.lseek(fd, offset, os.SEEK_SET)
+    with _write_at_lock:
+        os.lseek(fd, offset, os.SEEK_SET)
 
-    while view:
-        view = view[os.write(fd, view):]
+        while view:
+            view = view[os.write(fd, view):]
 
 
 class TokenBucket:
@@ -1899,17 +1902,28 @@ class Client(Methods):
                     dl_pool_size = max(1, int(os.environ.get("DZGRAM_BOT_DL_POOL", 5)))
                     dl_workers_per_session = max(1, int(os.environ.get("DZGRAM_BOT_DL_WORKERS", 3)))
                     dl_rate = int(os.environ.get("DZGRAM_BOT_DL_RATE", 64))
+                    dl_floor = float(os.environ.get("DZGRAM_BOT_DL_FLOOR", 8))
+                    dl_step = float(os.environ.get("DZGRAM_BOT_DL_STEP", 12))
                     dl_burst = 16
                 elif _is_premium:
                     dl_pool_size = max(1, int(os.environ.get("DZGRAM_PREMIUM_DL_POOL", 8)))
                     dl_workers_per_session = max(1, int(os.environ.get("DZGRAM_PREMIUM_DL_WORKERS", 5)))
                     dl_rate = int(os.environ.get("DZGRAM_PREMIUM_DL_RATE", 150))
+                    dl_floor = float(os.environ.get("DZGRAM_PREMIUM_DL_FLOOR", 16))
+                    dl_step = float(os.environ.get("DZGRAM_PREMIUM_DL_STEP", 16))
                     dl_burst = 60
                 else:
                     dl_pool_size = max(1, int(os.environ.get("DZGRAM_DL_POOL", 8)))
                     dl_workers_per_session = max(1, int(os.environ.get("DZGRAM_DL_WORKERS", 4)))
                     dl_rate = int(os.environ.get("DZGRAM_DL_RATE", 90))
+                    dl_floor = float(os.environ.get("DZGRAM_DL_FLOOR", 8))
+                    dl_step = float(os.environ.get("DZGRAM_DL_STEP", 12))
                     dl_burst = 45
+                dl_backoff = float(os.environ.get("DZGRAM_DL_BACKOFF", 0.85))
+                dl_recover = float(os.environ.get("DZGRAM_DL_RECOVER", 0.5))
+                dl_slow_chunk_seconds = max(
+                    0.5, float(os.environ.get("DZGRAM_DL_SLOW_CHUNK_SECONDS", 15.0))
+                )
 
                 total_chunks = min(total, max(0, math.ceil((file_size - offset_bytes) / chunk_size)))
                 pool_size = min(dl_pool_size, total_chunks)
@@ -1941,10 +1955,33 @@ class Client(Methods):
                 prefetch_budget = ReadAhead(self.read_ahead_slots)
                 prefetch_task = None
                 prefetch_offset = offset_bytes
-                _getfile_rate = AdaptiveBucket(rate=dl_rate, ceiling=max(dl_rate, 200),
-                                               burst=dl_burst, step=8.0)
+                _getfile_rate = AdaptiveBucket(
+                    rate=dl_rate,
+                    ceiling=max(dl_rate, 200),
+                    burst=dl_burst,
+                    floor=max(1.0, dl_floor),
+                    step=max(0.5, dl_step),
+                    backoff=min(max(dl_backoff, 0.1), 1.0),
+                    recover_interval=max(0.05, dl_recover),
+                    cooldown=max(0.0, dl_recover * 2),
+                )
                 _paced = _is_bot or not _is_premium
                 refresh_lock = asyncio.Lock()
+                active_pool: list = []
+
+                def _next_dl_session(current):
+                    if not active_pool:
+                        return current
+                    try:
+                        start = active_pool.index(current)
+                    except ValueError:
+                        start = -1
+                    for offset_idx in range(1, len(active_pool) + 1):
+                        candidate = active_pool[(start + offset_idx) % len(active_pool)]
+                        connected = getattr(candidate, "is_connected", None)
+                        if connected is None or connected.is_set():
+                            return candidate
+                    return active_pool[(start + 1) % len(active_pool)]
 
                 async def fetch_part(media, at):
                     nonlocal location
@@ -1957,7 +1994,9 @@ class Client(Methods):
                             used_reference = location.file_reference
                             result = await media.invoke(
                                 raw.functions.upload.GetFile(location=location, offset=at, limit=chunk_size),
-                                timeout=Session.MEDIA_WAIT_TIMEOUT, sleep_threshold=0,
+                                retries=1,
+                                timeout=Session.MEDIA_WAIT_TIMEOUT,
+                                sleep_threshold=0,
                             )
                             _getfile_rate.on_success()
                             return result
@@ -1985,12 +2024,17 @@ class Client(Methods):
                             transport_attempts += 1
                             if transport_attempts > Session.MAX_RETRIES:
                                 raise
-                            # The connection is broken. Make sure the session is
-                            # restarted before the next attempt so we are not
-                            # retrying against a dead socket. If a background
-                            # restart is already in progress, restart() waits
-                            # for it (see Session.restart).
+                            # Quarantine the broken connection and try another
+                            # ready pool member before restarting so a single
+                            # stalled socket does not pin this chunk.
                             connected = getattr(media, "is_connected", None)
+                            if len(active_pool) > 1:
+                                if connected is not None:
+                                    connected.clear()
+                                candidate = _next_dl_session(media)
+                                if candidate is not media:
+                                    media = candidate
+                                    connected = getattr(media, "is_connected", None)
                             restart = getattr(media, "restart", None)
                             if (connected is None or not connected.is_set()) and restart:
                                 try:
@@ -2197,7 +2241,8 @@ class Client(Methods):
                             raise
                     else:
                         pool = []
-                    n_sessions = len(pool)
+                    active_pool[:] = pool
+                    n_sessions = len(active_pool)
 
                     work = asyncio.Queue()
                     chunks_needed = min(
@@ -2237,22 +2282,42 @@ class Client(Methods):
                                     finally:
                                         prefetch_budget.release()
                                 else:
+                                    chunk_started_at = time.monotonic()
+                                    pause_before = _getfile_rate.pause_remaining()
                                     r = await fetch_part(session, offset)
+                                    chunk_elapsed = time.monotonic() - chunk_started_at
+                                    if (
+                                        chunk_elapsed >= dl_slow_chunk_seconds
+                                        and pause_before == 0.0
+                                        and _getfile_rate.pause_remaining() == 0.0
+                                        and len(active_pool) > 1
+                                    ):
+                                        previous = session
+                                        candidate = _next_dl_session(session)
+                                        if candidate is not previous:
+                                            log.info(
+                                                "Rotating download worker off slow session "
+                                                "(offset %s took %.1fs)",
+                                                offset,
+                                                chunk_elapsed,
+                                            )
+                                            session = candidate
                             except (OSError, TimeoutError):
                                 # fetch_part already retried and restarted the
                                 # session; the transport is genuinely broken.
                                 # Try a different pool member before giving up on
                                 # this offset. A GetFile at a given offset is
                                 # idempotent, so re-fetching is always safe.
-                                if n_sessions > 1:
+                                if len(active_pool) > 1:
                                     # Clear the broken connection so pool
                                     # selection skips it.
                                     connected = getattr(session, "is_connected", None)
                                     if connected is not None:
                                         connected.clear()
-                                    for _ in range(n_sessions - 1):
-                                        idx = pool.index(session) if session in pool else 0
-                                        nxt = pool[(idx + 1) % n_sessions]
+                                    pool_len = len(active_pool)
+                                    for _ in range(pool_len - 1):
+                                        idx = active_pool.index(session) if session in active_pool else 0
+                                        nxt = active_pool[(idx + 1) % pool_len]
                                         nxt_connected = getattr(nxt, "is_connected", None)
                                         if nxt_connected is None or nxt_connected.is_set():
                                             try:
@@ -2300,12 +2365,11 @@ class Client(Methods):
                     upgrade_task = None
                     if _is_bot and needs_pool and not pool_task.done():
                         async def upgrade_workers():
-                            active = list(pool)
                             def add_ready(expanded):
                                 for media in expanded:
-                                    if media in active:
+                                    if media in active_pool:
                                         continue
-                                    active.append(media)
+                                    active_pool.append(media)
                                     for _ in range(dl_workers_per_session):
                                         task = self.loop.create_task(_worker(media))
                                         task.add_done_callback(lambda _: data_ready.set())

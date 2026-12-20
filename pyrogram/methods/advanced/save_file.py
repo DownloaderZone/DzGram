@@ -42,10 +42,16 @@ PART_SIZE = 512 * 1024
 POOL_SIZE = 20
 READ_BUFFER = 4 * 1024 * 1024
 MAX_BATCH = 4 * 1024 * 1024
-STALL_TIMEOUT = int(os.environ.get("DZGRAM_UPLOAD_STALL_TIMEOUT", 300))
-UPLOAD_MEDIA_TIMEOUT = int(os.environ.get("DZGRAM_UPLOAD_TIMEOUT", 60))
+STALL_TIMEOUT = int(os.environ.get("DZGRAM_UPLOAD_STALL_TIMEOUT", 120))
+UPLOAD_MEDIA_TIMEOUT = int(os.environ.get("DZGRAM_UPLOAD_TIMEOUT", 25))
+UPLOAD_SLOW_PART_SECONDS = max(
+    0.5, float(os.environ.get("DZGRAM_UPLOAD_SLOW_PART_SECONDS", 10.0))
+)
+UPLOAD_DRAIN_REVIVE_SECONDS = max(
+    1.0, float(os.environ.get("DZGRAM_UPLOAD_DRAIN_REVIVE_SECONDS", 15.0))
+)
 UPLOAD_PART_RETRIES = max(1, int(os.environ.get("DZGRAM_UPLOAD_PART_RETRIES", 3)))
-UPLOAD_SESSION_RETRIES = max(1, int(os.environ.get("DZGRAM_UPLOAD_SESSION_RETRIES", 3)))
+UPLOAD_SESSION_RETRIES = max(1, int(os.environ.get("DZGRAM_UPLOAD_SESSION_RETRIES", 1)))
 UPLOAD_WORKER_SHUTDOWN_TIMEOUT = max(
     0.1, float(os.environ.get("DZGRAM_UPLOAD_WORKER_SHUTDOWN_TIMEOUT", 10))
 )
@@ -324,7 +330,25 @@ class SaveFile:
                             # undone by quarantining the fresh connection.
                             attempt_connection = getattr(session, "connection", None)
                             try:
+                                part_started_at = time.monotonic()
+                                flood_before = _flood_count
                                 await _send_part(session, data)
+                                part_elapsed = time.monotonic() - part_started_at
+                                if (
+                                    part_elapsed >= UPLOAD_SLOW_PART_SECONDS
+                                    and _flood_count == flood_before
+                                    and len(worker_sessions) > 1
+                                ):
+                                    previous = session
+                                    candidate = _next_upload_session(session)
+                                    if candidate is not previous:
+                                        log.info(
+                                            "Rotating upload worker off slow session "
+                                            "(part %s took %.1fs)",
+                                            getattr(data, "file_part", "?"),
+                                            part_elapsed,
+                                        )
+                                        session = candidate
                                 break
                             except StopTransmission:
                                 raise
@@ -707,33 +731,36 @@ class SaveFile:
                         await asyncio.sleep(0.05)
                         continue
 
-                    if now - last_completion > STALL_TIMEOUT:
-                        if not _revived:
-                            # One recovery attempt: a session whose connection
-                            # dropped mid-part never acks again on its own.
-                            _revived = True
-                            restarted = 0
-                            for session in dict.fromkeys(worker_sessions):
-                                connected = getattr(session, "is_connected", None)
-                                if connected is not None and not connected.is_set():
-                                    restarted += 1
-                                    try:
-                                        await session.restart(max_attempts=2)
-                                    except Exception:
-                                        log.warning(
-                                            "Upload session restart during drain "
-                                            "failed", exc_info=True
-                                        )
-                            if restarted:
-                                last_completion = now
-                                log.warning(
-                                    "Upload drain restarted %d dead session(s); "
-                                    "granting a grace window for the remaining "
-                                    "%d part(s)",
-                                    restarted, total_parts - _acked[0],
-                                )
-                                continue
+                    idle = now - last_completion
+                    if not _revived and idle > UPLOAD_DRAIN_REVIVE_SECONDS:
+                        # A session whose connection dropped mid-part never
+                        # acks again on its own; revive dead pool members
+                        # promptly instead of waiting for STALL_TIMEOUT.
+                        _revived = True
+                        restarted = 0
+                        for session in dict.fromkeys(worker_sessions):
+                            connected = getattr(session, "is_connected", None)
+                            if connected is not None and not connected.is_set():
+                                restarted += 1
+                                try:
+                                    await session.restart(max_attempts=2)
+                                except Exception:
+                                    log.warning(
+                                        "Upload session restart during drain "
+                                        "failed", exc_info=True
+                                    )
+                        if restarted:
+                            last_completion = now
+                            _revived = False
+                            log.warning(
+                                "Upload drain restarted %d dead session(s); "
+                                "granting a grace window for the remaining "
+                                "%d part(s)",
+                                restarted, total_parts - _acked[0],
+                            )
+                            continue
 
+                    if idle > STALL_TIMEOUT:
                         paused = _pacer.pause_remaining()
                         raise TimeoutError(
                             "Upload stalled while awaiting part acknowledgements "

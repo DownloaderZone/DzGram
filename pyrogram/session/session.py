@@ -126,7 +126,7 @@ def _run_in_background(coro, loop: Optional[asyncio.AbstractEventLoop] = None):
 class Session:
     START_TIMEOUT = 2
     WAIT_TIMEOUT = 15
-    MEDIA_WAIT_TIMEOUT = int(os.environ.get("DZGRAM_MEDIA_TIMEOUT", 60))
+    MEDIA_WAIT_TIMEOUT = int(os.environ.get("DZGRAM_MEDIA_TIMEOUT", 25))
     SLEEP_THRESHOLD = 10
     MAX_RETRIES = 10
     ACKS_THRESHOLD = 10
@@ -265,10 +265,13 @@ class Session:
             return utils.get_event_loop()
 
     def _address_candidates(self) -> List[tuple]:
+        candidates: List[tuple] = []
         if self.server_address and self.port is not None:
-            return [(self.server_address, self.port)]
+            candidates.append((self.server_address, self.port))
 
-        candidates = [DataCenter(self.dc_id, self.test_mode, self.client.ipv6, self.is_media)]
+        default = DataCenter(self.dc_id, self.test_mode, self.client.ipv6, self.is_media)
+        if default not in candidates:
+            candidates.append(default)
 
         config = Session.DC_ADDRESS_CACHE.get(self.test_mode)
         if config is not None:
@@ -994,6 +997,7 @@ class Session:
                     connection.send(payload), timeout or self.WAIT_TIMEOUT
                 )
             except asyncio.TimeoutError:
+                self._schedule_restart()
                 raise TimeoutError("Request send timed out")
 
             delivered = True
@@ -1184,6 +1188,8 @@ class Session:
                         await asyncio.sleep(min(2 ** (attempt - 1), 5))
                 elif isinstance(e, (InternalServerError, ServiceUnavailable)) or (
                     isinstance(e, TimeoutError)
+                    and not self.is_media
+                    and str(e) != "Request send timed out"
                     and time.monotonic() - self.last_packet_received < self.WAIT_TIMEOUT
                 ):
                     await asyncio.sleep(min(2 ** (attempt - 1), 30))

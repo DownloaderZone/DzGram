@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 
 class TCP:
     TIMEOUT = 10
-    SOCKET_BUFFER = int(os.environ.get("DZGRAM_SOCKET_BUFFER", 0))
+    SOCKET_BUFFER = int(os.environ.get("DZGRAM_SOCKET_BUFFER", 2 * 1024 * 1024))
 
     def __init__(self, ipv6: bool, proxy: dict, loop: Optional[asyncio.AbstractEventLoop] = None):
         self.socket = None
