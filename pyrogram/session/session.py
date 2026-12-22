@@ -1024,7 +1024,9 @@ class Session:
                 raise ConnectionResetError(str(result))
 
             if result is None:
-                raise TimeoutError
+                raise TimeoutError(
+                    f"Request {type(data).__name__} timed out after {timeout or self.WAIT_TIMEOUT}s"
+                )
 
             if isinstance(result, raw.types.RpcError):
                 if isinstance(data, Session.CUR_ALWD_INNR_QRYS):
@@ -1190,6 +1192,7 @@ class Session:
                     isinstance(e, TimeoutError)
                     and not self.is_media
                     and str(e) != "Request send timed out"
+                    and attempt == 1
                     and time.monotonic() - self.last_packet_received < self.WAIT_TIMEOUT
                 ):
                     await asyncio.sleep(min(2 ** (attempt - 1), 30))
