@@ -31,6 +31,18 @@ def test_layer_240_header():
         raw.types.VideoMessageDisplayMetadata(events=[]),
         raw.functions.payments.GetUnlistedStarGifts(gift_ids=[], offset="", limit=10),
         raw.functions.fragment.AssignUsername(username="example"),
+        raw.types.UpdateMasks(),
+        raw.types.InputMaskSlug(slug="example"),
+        raw.types.UpdateAgentSettings(settings=raw.types.agent.Settings(keys=[], model="example")),
+        raw.functions.agent.GetModels(provider="example", query="test", limit=10),
+        raw.functions.messages.GetMapPacks(version=1, roots=[5]),
+        raw.types.CodeSettings(sim_status=raw.types.InputSimStatus(
+            status=raw.types.SimMatchStatusMatched(), trigger="test", seq=1, check_date=2,
+        )),
+        raw.types.account.SimBindState(prompt=raw.types.SimBindPromptWarning(), last_seq=1),
+        raw.functions.ephemeral.SendMessage(
+            receiver_id=raw.types.InputUserSelf(), message="test", random_id=1, noforwards=True,
+        ),
     ],
 )
 def test_layer_240_wire_roundtrip(value):
@@ -43,6 +55,10 @@ def test_layer_240_wire_roundtrip(value):
 
 
 def test_layer_240_new_fields_and_ids():
+    assert raw.types.CodeSettings.ID == 0xF1313709
+    assert raw.types.account.SimBindState.ID == 0x061636C5
+    assert raw.functions.account.ConfirmSimBind.ID == 0x5A552844
+    assert "auto_code_entry" in raw.functions.auth.SignIn.__slots__
     assert raw.types.UserFull.ID == 0x12C774AD
     assert raw.types.Message.ID == 0xF901A47E
     assert "transcribed" in raw.types.Message.__slots__

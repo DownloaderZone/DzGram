@@ -275,6 +275,9 @@ def start(format: bool = False):
         if combinator_match:
             # noinspection PyShadowingBuiltins
             qualname, id, qualtype = combinator_match.groups()
+            # The upstream schema includes primitives handled by raw.core.
+            if qualname in {"boolFalse", "boolTrue", "true", "vector", "error", "null"}:
+                continue
 
             namespace, name = qualname.split(".") if "." in qualname else ("", qualname)
             name = camel(name)

@@ -333,6 +333,7 @@ class Dispatcher:
                     pass
 
             self.handler_worker_tasks.clear()
+            self.locks_list.clear()
             self.relief_workers.clear()
             self.groups.clear()
 
@@ -341,6 +342,8 @@ class Dispatcher:
     async def park(self):
         """Temporarily park a worker waiting for conversation input, spawning a relief worker."""
         async with self._park_lock:
+            if not self.handler_worker_tasks:
+                return
             self._parked += 1
             if len(self.relief_workers) < self._parked and len(self.relief_workers) < self.client.workers * 2:
                 lock = asyncio.Lock()

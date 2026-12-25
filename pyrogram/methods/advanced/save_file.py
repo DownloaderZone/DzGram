@@ -120,9 +120,10 @@ async def _stop_upload_workers(queue: asyncio.Queue, workers: list) -> list:
         if all(task.done() for task in active):
             break
         try:
-            await asyncio.wait_for(
-                queue.put(None), UPLOAD_WORKER_SHUTDOWN_TIMEOUT
-            )
+            if queue.full():
+                await asyncio.wait_for(queue.put(None), UPLOAD_WORKER_SHUTDOWN_TIMEOUT)
+            else:
+                queue.put_nowait(None)
         except asyncio.TimeoutError:
             break
         delivered += 1
@@ -255,7 +256,7 @@ class SaveFile:
                         _flood_seconds += e.value
                         # Let the drain loop know acks are paused by the server,
                         # not stuck: the stall clock must not run while sleeping.
-                        _last_flood[0] = time.monotonic() + e.value
+                        _last_flood[0] = max(_last_flood[0], time.monotonic() + e.value)
                         if self.sleep_threshold >= 0 and slept > self.sleep_threshold * MAX_FLOOD_WAITS:
                             raise
                         _pacer.on_flood()
@@ -276,7 +277,7 @@ class SaveFile:
                         slept += delay
                         _flood_count += 1
                         _flood_seconds += delay
-                        _last_flood[0] = time.monotonic() + delay
+                        _last_flood[0] = max(_last_flood[0], time.monotonic() + delay)
                         if self.sleep_threshold >= 0 and slept > self.sleep_threshold * MAX_FLOOD_WAITS:
                             raise
                         _pacer.on_flood()
@@ -317,6 +318,8 @@ class SaveFile:
                 # round-robin order (this runs synchronously here; the
                 # worker awaits the restart before resending the part).
                 return worker_sessions[(start + 1) % len(worker_sessions)]
+
+            completion = asyncio.Event()
 
             async def worker(session):
                 while True:
@@ -411,10 +414,22 @@ class SaveFile:
                     finally:
                         data = None
                         budget.release()
+                        completion.set()
 
-            async def read_batch():
-                batch_size = min(PART_SIZE * n_workers, MAX_BATCH)
-                return await self.loop.run_in_executor(self.executor, fp.read, batch_size)
+            def read_batch(size):
+                # Binary streams can return short reads even before EOF.
+                data = fp.read(size)
+                if len(data) == size:
+                    return data
+                parts = [data]
+                remaining = size - len(data)
+                while remaining:
+                    data = fp.read(remaining)
+                    if not data:
+                        raise OSError("Upload source ended before its declared size")
+                    parts.append(data)
+                    remaining -= len(data)
+                return b"".join(parts)
 
             part_size = PART_SIZE
 
@@ -504,7 +519,8 @@ class SaveFile:
             n_workers = pool_size * workers_per_session
             queue = asyncio.Queue(n_workers)
             from pyrogram.client import ReadAhead
-            budget = ReadAhead(self.read_ahead_slots)
+            slots = self.read_ahead_slots
+            budget = ReadAhead(slots)
             worker_sessions = list(pool)
             workers = [
                 self.loop.create_task(worker(pool[i % len(pool)]))
@@ -545,13 +561,10 @@ class SaveFile:
                     )
                 )
                 try:
-                    while not expansion.done():
-                        if is_bot:
-                            add_sessions([s for s in self.media_session_pools.get(dc_id, [])
-                                          if s.is_connected.is_set()])
-                            await asyncio.wait([expansion], timeout=0.05)
-                        else:
-                            await asyncio.sleep(0.05)
+                    while is_bot and not expansion.done():
+                        add_sessions([s for s in self.media_session_pools.get(dc_id, [])
+                                      if s.is_connected.is_set()])
+                        await asyncio.wait([expansion], timeout=0.05)
                     add_sessions(await expansion)
                 except Exception:
                     log.warning("Upload pool expansion failed; continuing with ready sessions", exc_info=True)
@@ -566,7 +579,7 @@ class SaveFile:
 
             async def _report(parts: int) -> None:
                 nonlocal _last_reported, _last_report_time
-                if not progress or parts == _last_reported:
+                if is_missing_part or not progress or parts == _last_reported:
                     return
                 now = time.monotonic()
                 if is_bot and _starting_part + parts != file_total_parts and _last_reported >= 0 and now - _last_report_time < 0.1:
@@ -596,6 +609,8 @@ class SaveFile:
             def _log_summary() -> None:
                 elapsed = max(time.monotonic() - _started_at, 1e-6)
                 uploaded = max(0, file_size - min(file_size, _starting_part * part_size))
+                if is_missing_part:
+                    uploaded = min(uploaded, part_size)
                 mib_s = uploaded / elapsed / 1048576
                 if _flood_count:
                     log.warning(
@@ -611,20 +626,26 @@ class SaveFile:
                     )
 
             try:
-                fp.seek(part_size * file_part)
-                next_batch_task = self.loop.create_task(read_batch())
+                start_offset = part_size * file_part
+                fp.seek(start_offset)
+                remaining = file_size - start_offset
+                if is_missing_part:
+                    remaining = min(remaining, part_size)
+                batch_size = min(part_size * n_workers, MAX_BATCH)
+                next_batch_task = self.loop.run_in_executor(
+                    self.executor, read_batch, min(batch_size, remaining)
+                )
                 if pool_size > len(pool):
                     pool_growth_task = self.loop.create_task(grow_pool())
 
-                while True:
+                while remaining:
                     batch = await next_batch_task
-                    next_batch_task = self.loop.create_task(read_batch())
-
-                    if not batch:
-                        next_batch_task.cancel()
-                        if not is_big and not is_missing_part:
-                            md5_sum = md5_sum.hexdigest()
-                        break
+                    remaining -= len(batch)
+                    next_batch_task = None
+                    if remaining:
+                        next_batch_task = self.loop.run_in_executor(
+                            self.executor, read_batch, min(batch_size, remaining)
+                        )
 
                     await _check_workers()
 
@@ -643,11 +664,28 @@ class SaveFile:
                                 file_id=file_id, file_part=file_part, bytes=chunk
                             )
 
-                        await budget.acquire()
+                        if slots.locked():
+                            # A hung worker can own the only shared slot, leaving
+                            # the producer blocked before it reaches the queue.
+                            while True:
+                                try:
+                                    await asyncio.wait_for(budget.acquire(), timeout=STALL_TIMEOUT)
+                                    break
+                                except asyncio.TimeoutError:
+                                    await _check_workers()
+                                    if _last_flood[0] <= time.monotonic() and not _pacer.pause_remaining():
+                                        raise TimeoutError("Upload stalled waiting for a read-ahead slot")
+                        else:
+                            await budget.acquire()
+                        if errors:
+                            raise errors[0]
 
                         while True:
                             try:
-                                await asyncio.wait_for(queue.put(rpc), timeout=30)
+                                if queue.full():
+                                    await asyncio.wait_for(queue.put(rpc), timeout=30)
+                                else:
+                                    queue.put_nowait(rpc)
                                 _stalled_since = 0.0
                                 break
                             except asyncio.TimeoutError:
@@ -676,16 +714,6 @@ class SaveFile:
                                     )
                                 await asyncio.sleep(1)
 
-                        if is_missing_part:
-                            next_batch_task.cancel()
-                            await stop_pool_growth()
-                            results = await _stop_upload_workers(queue, workers)
-                            for r in results:
-                                if isinstance(r, BaseException) and not isinstance(r, asyncio.CancelledError):
-                                    raise r
-                            _log_summary()
-                            return None
-
                         if not is_big and not is_missing_part:
                             md5_sum.update(chunk)
 
@@ -696,6 +724,8 @@ class SaveFile:
                         await _report(_acked[0])
 
                     batch = None
+                if md5_sum is not None:
+                    md5_sum = md5_sum.hexdigest()
 
             except StopTransmission:
                 raise
@@ -711,13 +741,15 @@ class SaveFile:
                 # growing the worker pool while the remaining parts drain.
                 last_acked = _acked[0]
                 last_completion = time.monotonic()
-                total_parts = file_total_parts - _starting_part
+                total_parts = 1 if is_missing_part else file_total_parts - _starting_part
                 _revived = False
 
                 while _acked[0] < total_parts and not errors:
+                    completion.clear()
                     await _check_workers()
 
                     if _acked[0] != last_acked:
+                        _revived = False
                         last_acked = _acked[0]
                         last_completion = time.monotonic()
                         await _report(_acked[0])
@@ -727,9 +759,7 @@ class SaveFile:
                     # Flood waits freeze the workers while the server cools
                     # down. That is throttling, not a stall: anchor the stall
                     # clock at the end of the current flood sleep.
-                    if _last_flood[0] > now:
-                        await asyncio.sleep(0.05)
-                        continue
+                    last_completion = max(last_completion, _last_flood[0])
 
                     idle = now - last_completion
                     if not _revived and idle > UPLOAD_DRAIN_REVIVE_SECONDS:
@@ -751,7 +781,6 @@ class SaveFile:
                                     )
                         if restarted:
                             last_completion = now
-                            _revived = False
                             log.warning(
                                 "Upload drain restarted %d dead session(s); "
                                 "granting a grace window for the remaining "
@@ -771,8 +800,13 @@ class SaveFile:
                             f"{f', paused for another {paused:.0f}s' if paused else ''})"
                         )
 
-                    await asyncio.sleep(0.05)
+                    try:
+                        await asyncio.wait_for(completion.wait(), timeout=min(1.0, STALL_TIMEOUT - idle))
+                    except asyncio.TimeoutError:
+                        pass
 
+                if errors:
+                    raise errors[0]
                 await stop_pool_growth()
                 results = await _stop_upload_workers(queue, workers)
                 for r in results:
@@ -780,8 +814,10 @@ class SaveFile:
                         raise r
                 if errors:
                     raise errors[0]
-                await _report(file_total_parts - _starting_part)
+                await _report(total_parts)
                 _log_summary()
+                if is_missing_part:
+                    return None
                 if is_big:
                     return raw.types.InputFileBig(
                         id=file_id,

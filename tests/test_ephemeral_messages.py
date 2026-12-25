@@ -21,7 +21,27 @@ from datetime import datetime, timezone
 
 import pytest
 
-from pyrogram import raw, types
+from pyrogram import Client, raw, types
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rich_text", [None, "**hello**"])
+async def test_ephemeral_protection(rich_text):
+    client = Client("ephemeral", api_id=1, api_hash="test")
+    requests = []
+
+    async def resolve(peer):
+        return raw.types.InputPeerUser(user_id=peer, access_hash=1)
+
+    async def invoke(query):
+        requests.append(query)
+        return raw.types.UpdatesTooLong()
+
+    client.resolve_peer = resolve
+    client.invoke = invoke
+    await client.send_ephemeral_message(1, 2, "hello", rich_text=rich_text, protect_content=True)
+    assert requests[0].noforwards is True
+    client.executor.shutdown(wait=True)
 
 
 class FakeClient:

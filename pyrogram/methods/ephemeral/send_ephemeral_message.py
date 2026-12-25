@@ -45,6 +45,7 @@ class SendEphemeralMessage:
         rich_text: Optional[str] = None,
         rich_text_parse_mode: "enums.ParseMode" = enums.ParseMode.MARKDOWN,
         disable_web_page_preview: Optional[bool] = None,
+        protect_content: Optional[bool] = None,
     ) -> "types.Message":
         """Send an ephemeral message visible only to a specific user and the bot in a group.
 
@@ -88,6 +89,9 @@ class SendEphemeralMessage:
                 Ignored. The ephemeral message RPC has no link preview field,
                 so this cannot be honoured. Kept only for backwards compatibility.
 
+            protect_content (``bool``, *optional*):
+                Prevent forwarding and saving the message.
+
         Returns:
             :obj:`~pyrogram.types.Message`: On success, the sent ephemeral message is returned.
 
@@ -118,6 +122,7 @@ class SendEphemeralMessage:
                     reply_to=await utils._get_reply_message_parameters(self, None, reply_parameters),
                     reply_markup=await reply_markup.write(self) if reply_markup else None,
                     rich_message=rich_message,
+                    noforwards=protect_content,
                     query_id=query_id,
                 )
             )
@@ -129,6 +134,7 @@ class SendEphemeralMessage:
                     peer=await self.resolve_peer(chat_id),
                     receiver_id=receiver,
                     message=plain_text,
+                    noforwards=protect_content,
                     random_id=self.rnd_id(),
                     entities=entities or None,
                     reply_to=await utils._get_reply_message_parameters(self, None, reply_parameters),

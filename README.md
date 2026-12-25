@@ -81,7 +81,7 @@ Downloads request their first chunk on the authorized datacenter API session
 while the parallel media pool starts in the background. Enable INFO logging for
 `pyrogram.client` to see authorization readiness and first-response timings.
 Cold bot uploads can also send their first parts on the existing API connection.
-Bot downloads continue on that connection if media pool setup is slow, then add
+Downloads continue on the authorized connection if media pool setup is slow, then add
 media workers when those connections are ready. Bot rates ramp up by 16 upload
 parts/sec or 8 download chunks/sec per successful second, with flood backoff.
 Upload workers join as individual media connections become ready and stay active
@@ -102,7 +102,12 @@ connection's retries is resent through another ready pool connection (three
 attempts by default, `DZGRAM_UPLOAD_PART_RETRIES`). Worker shutdown is bounded,
 so a broken connection cannot leave `save_file()` stuck forever after the error.
 If parts stay unacknowledged, the upload fails after the no-progress timeout
-(180 seconds by default, `DZGRAM_UPLOAD_STALL_TIMEOUT`).
+(120 seconds by default, `DZGRAM_UPLOAD_STALL_TIMEOUT`).
+
+`DZGRAM_MAX_READ_AHEAD` limits shared read-ahead slots per event loop (default
+128, minimum 1). Each prefetched download chunk uses one slot until written or
+consumed. Upload parts share this budget. Smaller values reduce buffering and
+can limit throughput on high-latency connections.
 
 Reconnects are paced at the client level. A media pool restart dials one
 connection at a time, spaced by `DZGRAM_CONNECT_MIN_INTERVAL` (0.25 seconds), and
@@ -156,29 +161,18 @@ Connection counts can be tuned before starting your client:
 
 | Account | Upload pool | Download pool | Download workers per connection |
 | --- | --- | --- | --- |
-| User | `DZGRAM_UPLOAD_POOL` (12) | `DZGRAM_DL_POOL` (5) | `DZGRAM_DL_WORKERS` (3) |
+| User | `DZGRAM_UPLOAD_POOL` (16) | `DZGRAM_DL_POOL` (8) | `DZGRAM_DL_WORKERS` (4) |
 | Bot | `DZGRAM_BOT_UPLOAD_POOL` (8) | `DZGRAM_BOT_DL_POOL` (5) | `DZGRAM_BOT_DL_WORKERS` (3) |
-| Premium | `DZGRAM_PREMIUM_UPLOAD_POOL` (14) | `DZGRAM_PREMIUM_DL_POOL` (6) | `DZGRAM_PREMIUM_DL_WORKERS` (4) |
+| Premium | `DZGRAM_PREMIUM_UPLOAD_POOL` (16) | `DZGRAM_PREMIUM_DL_POOL` (8) | `DZGRAM_PREMIUM_DL_WORKERS` (5) |
 
 ### API layer
 
-DzGram 2.3.43 targets Telegram layer 234. Production only accepts layer 234
-(users and bots); layers 235-238 answer `CONNECTION_LAYER_INVALID`, so the newer
-schema is merged under the last accepted layer number. The schema is synced with
-the latest [TGScheme](https://github.com/TGScheme/Schema) layer 237 preview
-extract (cross-checked against Kurigram): Feed/for-you posts, interest
-categories, feed settings and hidden channels, SIM-bind account methods and
-diagnostics, bot profile widgets, wallet staking, voice call models, grouped
-page blocks, merged resale gift listings, and `reportNotSpam`.
-
-Wire compatibility is deliberate: constructors Telegram already sends or returns
-at layer 234 keep their previous ids (`userFull`, `messages.sponsoredMessages`,
-`inputMessageReadMetric`, `channels.joinChannel`, `feed.feedMessages`,
-`feed.feedMessagesNotModified`, `feed.getFeed`), because a constructor id is a
-hash of its field list and the server cannot send the new layout under the old
-id. Purely additive optional flag bits (`dialog.spam`, `peerSettings.spam`,
-`starGift.new`, `authorization.sim_bind_primary`, `feed.getForYou.refresh`) are
-merged since they do not change the payload.
+DzGram targets Telegram layer 240, based on the
+[TGScheme Android preview](https://github.com/TGScheme/Schema/tree/c39f0abbf84b1f93337b114caed04a7b49f70950).
+The raw API includes agent settings and providers, SIM status and binding,
+masks, and map packs. `send_ephemeral_message(..., protect_content=True)`
+requests forwarding protection. Availability of preview methods depends on
+Telegram and the account.
 
 Bot settings now use the real `bots.setBotSettings` RPC via
 `set_bot_settings`. The previous `get_my_settings`/`set_my_settings`/

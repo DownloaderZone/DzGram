@@ -5,10 +5,136 @@ from types import SimpleNamespace
 import pytest
 
 from pyrogram import Client, raw
+from pyrogram.client import Cache
+from pyrogram.file_id import FileType
 from pyrogram.methods.advanced import save_file as save_file_module
 from pyrogram.methods.advanced.save_file import _wait_upload_workers
 from pyrogram.session import Session
 from tests.test_media import FakeStorage, FakeMediaSession, PART_SIZE, CHUNK_SIZE, make_file_id
+
+
+def test_cache_evicts_oldest_entries_after_replacement():
+    cache = Cache(4)
+    for key in [1, 2, 3, 4, 1, 5]:
+        cache[key] = key
+    assert list(cache.store) == [1, 5]
+
+
+@pytest.mark.asyncio
+async def test_failed_media_pool_falls_back_to_authorized_session():
+    client = Client("pool_failure", api_id=1, api_hash="test")
+    data = b"x" * CHUNK_SIZE + b"end"
+    media = FakeMediaSession(data)
+    requested = []
+
+    async def get_session(*args):
+        return media
+
+    async def failed_pool(dc_id, count):
+        requested.append(count)
+        raise OSError("pool unavailable")
+
+    client.get_session = get_session
+    client._get_media_session_pool = failed_pool
+    stream = client.get_file(make_file_id(), file_size=len(data))
+    assert b"".join([part async for part in stream]) == data
+    assert requested == [1]
+    client.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_stalled_upload_with_a_single_slot(monkeypatch):
+    budget = asyncio.BoundedSemaphore(1)
+    monkeypatch.setattr(Client, "read_ahead_slots", property(lambda self: budget))
+    monkeypatch.setattr(save_file_module, "STALL_TIMEOUT", 0.1)
+    client = Client("blocked_slot", api_id=1, api_hash="test")
+    client.storage = FakeStorage()
+
+    class Media:
+        async def invoke(self, query, **kwargs):
+            await asyncio.Event().wait()
+
+    client.upload_sessions[2] = [Media()]
+    with pytest.raises(TimeoutError, match="read-ahead slot"):
+        await asyncio.wait_for(client.save_file(io.BytesIO(b"x" * (2 * PART_SIZE))), 2)
+    assert budget._value == 1
+    client.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_memory", [True, False])
+async def test_prefetch_with_one_shared_slot(tmp_path, monkeypatch, in_memory):
+    budget = asyncio.BoundedSemaphore(1)
+    monkeypatch.setattr(Client, "read_ahead_slots", property(lambda self: budget))
+    client = Client("one_slot", api_id=1, api_hash="test")
+    data = b"".join(bytes([n]) * CHUNK_SIZE for n in range(6)) + b"end"
+    media = FakeMediaSession(data, delay=0.002)
+
+    async def get_session(*args):
+        return media
+
+    async def pool(*args):
+        return [media, media]
+
+    client.get_session = get_session
+    client._get_media_session_pool = pool
+    packet = (make_file_id(), str(tmp_path), "file", in_memory, len(data), None, ())
+    result = await asyncio.wait_for(client.handle_download(packet), 3)
+    assert (result.getvalue() if in_memory else (tmp_path / "file").read_bytes()) == data
+    assert sorted(media.requests) == list(range(0, len(data), CHUNK_SIZE))
+    assert budget._value == 1
+    client.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_chat_photo_without_file_reference():
+    client = Client("chat_photo", api_id=1, api_hash="test")
+    file_id = make_file_id(file_type=FileType.CHAT_PHOTO)
+    file_id.chat_id = 1
+    file_id.chat_access_hash = 123
+    client.media_sessions[2] = FakeMediaSession(b"photo")
+    assert [chunk async for chunk in client.get_file(file_id)] == [b"photo"]
+    client.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_short_upload_reads_preserve_part_boundaries():
+    client = Client("short_read", api_id=1, api_hash="test")
+    client.storage = FakeStorage()
+    parts = {}
+
+    class ShortReads(io.BytesIO):
+        def read(self, size):
+            return super().read(min(size, 8191))
+
+    class Media:
+        async def invoke(self, query, **kwargs):
+            parts[query.file_part] = query.bytes
+            return True
+
+    client.upload_sessions[2] = [Media()]
+    data = b"a" * PART_SIZE + b"end"
+    result = await client.save_file(ShortReads(data))
+    assert result.parts == 2
+    assert parts == {0: data[:PART_SIZE], 1: b"end"}
+    client.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_repair_reads_only_requested_part_and_propagates_failure():
+    client = Client("repair_failure", api_id=1, api_hash="test")
+    client.storage = FakeStorage()
+
+    class Media:
+        async def invoke(self, query, **kwargs):
+            raise ValueError("repair failed")
+
+    client.upload_sessions[2] = [Media()]
+    source = io.BytesIO(b"a" * (3 * PART_SIZE))
+    with pytest.raises(ValueError, match="repair failed"):
+        await client.save_file(source, file_id=42, file_part=1)
+    assert source.tell() == 2 * PART_SIZE
+    client.executor.shutdown(wait=True)
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from importlib import import_module
 from io import StringIO, BytesIO
+from itertools import islice
 from mimetypes import MimeTypes
 from pathlib import Path
 from typing import AsyncGenerator, Callable, Optional, Tuple, Union
@@ -83,7 +84,7 @@ def transfer_budget(size: int) -> asyncio.Semaphore:
     budget = _transfer_budgets.get(loop)
 
     if budget is None:
-        budget = asyncio.Semaphore(size)
+        budget = asyncio.Semaphore(max(1, size))
         _transfer_budgets[loop] = budget
 
     return budget
@@ -1926,9 +1927,9 @@ class Client(Methods):
                 )
 
                 total_chunks = min(total, max(0, math.ceil((file_size - offset_bytes) / chunk_size)))
-                pool_size = min(dl_pool_size, total_chunks)
-                total_workers = min(dl_pool_size * dl_workers_per_session, total_chunks)
-                needs_pool = min(total, total_chunks) > 1
+                # Chunk zero already uses the authorized connection.
+                pool_size = min(dl_pool_size, max(0, total_chunks - 1))
+                needs_pool = total_chunks > 1
                 _fake = self.media_sessions.get(dc_id)
                 use_fake = _fake is not None and not isinstance(_fake, Session)
                 # Test hook: allow FakeMediaSession injection via media_sessions
@@ -1991,7 +1992,7 @@ class Client(Methods):
                         if _paced:
                             await _getfile_rate.acquire()
                         try:
-                            used_reference = location.file_reference
+                            used_reference = getattr(location, "file_reference", None)
                             result = await media.invoke(
                                 raw.functions.upload.GetFile(location=location, offset=at, limit=chunk_size),
                                 retries=1,
@@ -2041,7 +2042,7 @@ class Client(Methods):
                                     await restart(
                                         max_attempts=Session.MAX_AUTO_RESTART_ATTEMPTS
                                     )
-                                except (Exception, asyncio.CancelledError):
+                                except Exception:
                                     pass
                             (log.warning if transport_attempts > 1 else log.debug)(
                                 "Retrying download chunk at offset %s after %s "
@@ -2081,7 +2082,7 @@ class Client(Methods):
                 try:
                     while True:
                         try:
-                            used_reference = location.file_reference
+                            used_reference = getattr(location, "file_reference", None)
                             r = await session.invoke(
                                 raw.functions.upload.GetFile(
                                     location=location,
@@ -2191,7 +2192,7 @@ class Client(Methods):
                         while current < total:
                             while True:
                                 try:
-                                    used_reference = location.file_reference
+                                    used_reference = getattr(location, "file_reference", None)
                                     r = await session.invoke(
                                         raw.functions.upload.GetFile(
                                             location=location,
@@ -2223,22 +2224,23 @@ class Client(Methods):
                                 return
                         return
 
-                    total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
-                    pool_size = min(dl_pool_size, total_chunks)
-                    total_workers = min(dl_pool_size * dl_workers_per_session, total_chunks)
                     if needs_pool:
                         try:
-                            if _is_bot and not pool_task.done():
+                            if not pool_task.done():
                                 await asyncio.wait([pool_task], timeout=0.1)
-                            if _is_bot and not pool_task.done():
+                            if not pool_task.done():
                                 # Keep downloading on the authorized connection
                                 # instead of stalling at 1 MiB for a slow pool.
                                 await drop_prefetch()
                                 pool = [session]
                             else:
-                                pool = await pool_task
+                                pool = await pool_task or [session]
                                 if prefetch_task is not None:
                                     await prefetch_task
+                        except Exception:
+                            await drop_prefetch()
+                            log.warning("Media pool unavailable; continuing on authorized session", exc_info=True)
+                            pool = [session]
                         except BaseException:
                             await drop_prefetch()
                             raise
@@ -2247,17 +2249,17 @@ class Client(Methods):
                     active_pool[:] = pool
                     n_sessions = len(active_pool)
 
-                    work = asyncio.Queue()
-                    chunks_needed = min(
-                        total - current,
-                        math.ceil((file_size - offset_bytes) / chunk_size),
-                    )
-                    for i in range(chunks_needed):
-                        work.put_nowait(offset_bytes + i * chunk_size)
+                    chunks_needed = total_chunks - current
+                    total_workers = min(n_sessions * dl_workers_per_session, chunks_needed)
+                    # Workers take offsets synchronously, so no queue or per-chunk
+                    # allocation is needed to distribute a large file.
+                    work = iter(range(offset_bytes, offset_bytes + chunks_needed * chunk_size, chunk_size))
 
                     _write_mode = _write_file is not None and file_size > 0
                     data_ready = asyncio.Event()
-                    buffer_slots = ReadAhead(self.read_ahead_slots)
+                    # Prefetched chunks already own a slot. Keep it until the
+                    # consumer or disk writer releases the chunk.
+                    buffer_slots = prefetch_budget
                     if not _write_mode:
                         received = {}
                     else:
@@ -2270,20 +2272,17 @@ class Client(Methods):
                     async def _worker(session):
                         nonlocal _done_count, _done_bytes
                         while True:
-                            try:
-                                offset = work.get_nowait()
-                            except asyncio.QueueEmpty:
+                            offset = next(work, None)
+                            if offset is None:
                                 return
 
                             ahead = prefetched.pop(offset, None)
-                            await buffer_slots.acquire()
+                            if ahead is None:
+                                await buffer_slots.acquire()
 
                             try:
                                 if ahead is not None:
-                                    try:
-                                        r = await ahead
-                                    finally:
-                                        prefetch_budget.release()
+                                    r = await ahead
                                 else:
                                     chunk_started_at = time.monotonic()
                                     pause_before = _getfile_rate.pause_remaining()
@@ -2318,9 +2317,9 @@ class Client(Methods):
                                     if connected is not None:
                                         connected.clear()
                                     pool_len = len(active_pool)
-                                    for _ in range(pool_len - 1):
-                                        idx = active_pool.index(session) if session in active_pool else 0
-                                        nxt = active_pool[(idx + 1) % pool_len]
+                                    idx = active_pool.index(session)
+                                    for step in range(1, pool_len):
+                                        nxt = active_pool[(idx + step) % pool_len]
                                         nxt_connected = getattr(nxt, "is_connected", None)
                                         if nxt_connected is None or nxt_connected.is_set():
                                             try:
@@ -2366,7 +2365,7 @@ class Client(Methods):
                     ]
 
                     upgrade_task = None
-                    if _is_bot and needs_pool and not pool_task.done():
+                    if needs_pool and not pool_task.done():
                         async def upgrade_workers():
                             def add_ready(expanded):
                                 for media in expanded:
@@ -2553,9 +2552,10 @@ class Client(Methods):
                                 _offset_bytes=offset_bytes,
                                 _decrypted_chunk=decrypted_chunk,
                             ):
+                                view = memoryview(_decrypted_chunk)
                                 for h in _hashes:
                                     at = h.offset - _offset_bytes
-                                    cdn_chunk = _decrypted_chunk[at:at + h.limit]
+                                    cdn_chunk = view[at:at + h.limit]
                                     CDNFileHashMismatch.check(
                                         h.hash == sha256(cdn_chunk).digest(),
                                         "h.hash == sha256(cdn_chunk).digest()"
@@ -2646,5 +2646,6 @@ class Cache:
         self.store[key] = value
 
         if len(self.store) > self.capacity:
-            for _ in range(self.capacity // 2 + 1):
-                del self.store[next(iter(self.store))]
+            # Repeatedly starting a new iterator scans past every deleted key.
+            for oldest in tuple(islice(self.store, max(0, self.capacity // 2 + 1))):
+                del self.store[oldest]
