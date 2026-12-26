@@ -113,12 +113,15 @@ struct Inner {
     transfer_window: usize,
 }
 #[derive(Clone)]
+/// A shared Telegram connection manager. Clones share the session and update queue.
 pub struct Client(Arc<Inner>);
 impl Client {
+    /// Open a session with eight requests per transfer. `None` keeps state in memory.
+    /// A `.dzsession` file stores unencrypted authorization keys; keep it private.
     pub async fn open(api_id: i32, api_hash: String, path: Option<PathBuf>) -> Result<Self> {
         Self::open_with_window(api_id, api_hash, path, 8).await
     }
-    /// Concurrent requests per transfer. Four files may run at once.
+    /// Set the initial request window (1–16) per transfer. Four files may run at once.
     pub async fn open_with_window(
         api_id: i32,
         api_hash: String,
@@ -156,6 +159,8 @@ impl Client {
     pub fn raw(&self) -> &Self {
         self
     }
+    /// Shut down all clones, save session state and release the file lock.
+    /// The Telegram session remains authorized.
     pub async fn close(&self) -> Result<()> {
         self.0.stop.send_replace(true);
         self.0.transfers.close();
@@ -165,7 +170,7 @@ impl Client {
     pub(crate) fn home(&self) -> i32 {
         self.0.store.data.lock().unwrap().home
     }
-    pub(crate) async fn wait_for_download(&self, seconds: u64) -> Result<()> {
+    pub(crate) async fn wait_for_transfer(&self, seconds: u64) -> Result<()> {
         let mut stop = self.0.stop.subscribe();
         tokio::select! {
             _=stop.wait_for(|closed|*closed)=>bail!("client closed"),
@@ -197,6 +202,7 @@ impl Client {
             })
             .clone())
     }
+    /// Submit a serialized TL function and return the raw TL response.
     pub async fn invoke_raw(&self, request: &[u8]) -> Result<Vec<u8>> {
         ensure!(
             !request.is_empty() && request.len().is_multiple_of(4) && request.len() <= 1 << 20,
@@ -209,6 +215,8 @@ impl Client {
         self.remember(&response);
         Ok(response)
     }
+    /// Submit a TL object such as `serde_json::json!({"_":"updates.getState"})`.
+    /// Encode binary fields with standard base64.
     pub async fn invoke(&self, query: &V) -> Result<V> {
         self.rpc_at(self.home(), query).await
     }
@@ -375,6 +383,7 @@ impl Client {
         self.0.store.save(false)?;
         Ok(Peer(id, user.clone()))
     }
+    /// Sign in a bot or verify that an existing session belongs to its ID.
     pub async fn start_bot(&self, token: &str) -> Result<User> {
         let id = token
             .split_once(':')
@@ -414,6 +423,7 @@ impl Client {
         );
         Ok(())
     }
+    /// Submit the login code. On `Ok(false)`, continue with [`Self::check_password`].
     pub async fn sign_in(&self, code: &str) -> Result<bool> {
         let mut state = self.0.login.lock().await;
         let Login::Code(phone, hash) = &*state else {
@@ -561,6 +571,151 @@ impl Client {
 mod tests {
     use super::*;
     use crate::InputMessage;
+    #[tokio::test]
+    async fn closing_interrupts_upload_backoff() -> Result<()> {
+        let client = Client::open_with_window(1, "test".into(), None, 1).await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input.bin");
+        std::fs::write(&path, b"sample")?;
+        let (link, mut requests) = Link::channel();
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let sender = client.clone();
+        let task = tokio::spawn(async move { sender.send_file("me", &path, "", false).await });
+        let (request, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), requests.recv())
+                .await?
+                .context("upload not submitted")?;
+        assert_eq!(kind(&decode(&request)?), "upload.saveFilePart");
+        reply
+            .send(Err(anyhow::anyhow!("Telegram transport error -429")))
+            .unwrap();
+        tokio::task::yield_now().await;
+        client.close().await?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), task).await??;
+        assert_eq!(result.err().unwrap().to_string(), "client closed");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn upload_retries_only_missing_parts() -> Result<()> {
+        use md5::{Digest, Md5};
+        let client = Client::open_with_window(1, "test".into(), None, 3).await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input.bin");
+        let data: Vec<_> = (0..3 * 524288 + 17).map(|i| (i / 524288) as u8).collect();
+        std::fs::write(&path, &data)?;
+        let mut sequence = [0, 1, 2, 0, 2, 3].into_iter().enumerate();
+        let link = Link::fixture(move |q| {
+            Ok(match kind(&q) {
+                "contacts.resolveUsername" => {
+                    json!({"_":"contacts.resolvedPeer","peer":{"_":"peerUser","user_id":9},"chats":[],"users":[{"_":"user","id":9,"access_hash":123}]})
+                }
+                "upload.saveFilePart" => {
+                    let (index, part) = sequence.next().unwrap();
+                    assert_eq!(q["file_part"], part);
+                    assert_eq!(bytes(&q["bytes"])?, data.chunks(524288).nth(part).unwrap());
+                    if matches!(index, 0 | 2) {
+                        bail!("420 FLOOD_WAIT_1")
+                    }
+                    json!({"_":"boolTrue"})
+                }
+                "messages.sendMedia" => {
+                    assert!(sequence.next().is_none());
+                    assert_eq!(
+                        q["media"]["file"]["md5_checksum"],
+                        format!("{:x}", Md5::digest(&data))
+                    );
+                    json!({"_":"updateShortSentMessage","id":14,"pts":1,"pts_count":1,"date":42,"out":true})
+                }
+                other => bail!("unexpected call {other}"),
+            })
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        client.send_file("@example", &path, "", false).await?;
+        client.close().await
+    }
+    #[tokio::test]
+    #[ignore = "large local file benchmark; requires 3.1 GiB of temporary space"]
+    async fn bench_large_files() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::time::Instant;
+        const MIB: usize = 1 << 20;
+        for (mib, tail) in [(256, 0), (1024, 37)] {
+            let size = mib * MIB + tail;
+            let dir = tempfile::tempdir()?;
+            let src = dir.path().join("source.bin");
+            let dest = dir.path().join("output.bin");
+            let mut expected = Sha256::new();
+            {
+                let mut file = std::fs::File::create(&src)?;
+                let mut buf = vec![0; MIB];
+                for offset in (0..size).step_by(MIB) {
+                    let chunk = &mut buf[..MIB.min(size - offset)];
+                    getrandom::fill(chunk).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    expected.update(&*chunk);
+                    file.write_all(chunk)?;
+                }
+            }
+            let expected = expected.finalize();
+            for window in [1, 8] {
+                let client = Client::open_with_window(1, "test".into(), None, window).await?;
+                let mut remote = tempfile::tempfile_in(dir.path())?;
+                let parts = size.div_ceil(MIB / 2);
+                let mut next = 0;
+                let link = Link::fixture(move |q| {
+                    Ok(match kind(&q) {
+                        "contacts.resolveUsername" => {
+                            json!({"_":"contacts.resolvedPeer","peer":{"_":"peerUser","user_id":9},"chats":[],"users":[{"_":"user","id":9,"access_hash":123}]})
+                        }
+                        "upload.saveBigFilePart" => {
+                            assert_eq!(q["file_part"], next);
+                            assert_eq!(q["file_total_parts"], parts);
+                            remote.write_all(&bytes(&q["bytes"])?)?;
+                            next += 1;
+                            json!({"_":"boolTrue"})
+                        }
+                        "messages.sendMedia" => {
+                            assert_eq!(next, parts);
+                            assert_eq!(remote.stream_position()?, size as u64);
+                            assert_eq!(kind(&q["media"]["file"]), "inputFileBig");
+                            let msg = json!({"_":"message","id":13,"date":42,"peer_id":{"_":"peerUser","user_id":9},"message":"",
+                                "media":{"_":"messageMediaDocument","document":{"_":"document","id":4,"access_hash":23,"file_reference":"","date":42,
+                                "mime_type":"application/octet-stream","size":size,"dc_id":2,"attributes":[]}}});
+                            json!({"_":"updates","updates":[{"_":"updateNewMessage","message":msg,"pts":2,"pts_count":1}],"users":[],"chats":[],"date":42,"seq":1})
+                        }
+                        "upload.getFile" => {
+                            let offset = usize::try_from(num(&q["offset"])?)?;
+                            assert_eq!(q["limit"], MIB);
+                            remote.seek(SeekFrom::Start(offset as u64))?;
+                            let mut data = vec![0; MIB.min(size - offset)];
+                            remote.read_exact(&mut data)?;
+                            json!({"_":"upload.file","mtime":12,"type":{"_":"storage.fileUnknown"},"bytes":binary(&data)})
+                        }
+                        other => bail!("unexpected call {other}"),
+                    })
+                });
+                client.0.links.lock().unwrap().insert(2, Arc::new(link));
+                let start = Instant::now();
+                let msg = client.send_file("@example", &src, "", false).await?;
+                let upload = start.elapsed().as_secs_f64();
+                let start = Instant::now();
+                assert!(msg.download_media(&dest).await?);
+                let download = start.elapsed().as_secs_f64();
+                let mut actual = Sha256::new();
+                std::io::copy(&mut std::fs::File::open(&dest)?, &mut actual)?;
+                assert_eq!(actual.finalize(), expected);
+                std::fs::remove_file(&dest)?;
+                let amount = size as f64 / MIB as f64;
+                println!(
+                    "{size} bytes window {window}: upload {:.2} download {:.2} MiB/s SHA256 OK",
+                    amount / upload,
+                    amount / download
+                );
+                client.close().await?;
+            }
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn download_retries_only_throttled_offsets() -> Result<()> {
         let client = Client::open_with_window(1, "test".into(), None, 3).await?;

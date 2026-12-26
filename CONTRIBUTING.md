@@ -11,8 +11,15 @@ Run in a fresh Python virtual environment with stable Rust on `PATH`:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --locked
+python tools/generate_docs.py
+python tools/generate_docs.py --check
+cargo doc --locked --no-deps -p dzgram
 python -m pip install .
 python -I -m unittest discover -s bindings/tests
 ```
+
+Commit `docs/python.md` alongside changes to the stub. CI checks the generated
+reference and builds the Rust HTML docs as the `dzgram-rustdoc` artifact.
+Open `target/doc/dzgram/index.html` to preview them locally.
 
 Use synthetic fixtures in tests. Keep Telegram credentials and session files private.

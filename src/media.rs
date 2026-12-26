@@ -2,10 +2,10 @@ use crate::{Client, InputMessage, Message, Result, tl::*, wire::random_id};
 use anyhow::{Context, ensure};
 use md5::{Digest, Md5};
 use serde_json::json;
-use std::{collections::VecDeque, path::Path};
+use std::{collections::VecDeque, io::SeekFrom, path::Path};
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 
 const PART: usize = 512 * 1024;
@@ -78,6 +78,10 @@ impl Chunk {
 }
 fn flood_wait(e: &anyhow::Error) -> Option<u64> {
     let text = e.to_string();
+    // Transport-level rate limits carry no retry interval.
+    if text == "Telegram transport error -429" {
+        return Some(30);
+    }
     text.strip_prefix("420 FLOOD_WAIT_")?
         .parse::<u64>()
         .ok()
@@ -91,6 +95,8 @@ async fn uploaded(reply: Reply) -> Result<()> {
     Ok(())
 }
 impl Client {
+    /// Upload a file in 512 KiB parts and send it as a document or photo.
+    /// Files over 10 MiB use Telegram's large-file upload method.
     pub async fn send_file(
         &self,
         chat: &str,
@@ -99,7 +105,7 @@ impl Client {
         photo: bool,
     ) -> Result<Message> {
         let peer = self.resolve_peer(chat).await?;
-        let (_permit, window) = self.transfer().await?;
+        let (_permit, mut window) = self.transfer().await?;
         let mut f = File::open(path).await?;
         let size = usize::try_from(f.metadata().await?.len())?;
         let parts = size.div_ceil(PART);
@@ -109,21 +115,45 @@ impl Client {
         let mut hash = Md5::new();
         let mut pending = VecDeque::with_capacity(window);
         let link = self.link(self.home())?;
-        for part in 0..parts {
-            if pending.len() == window {
-                uploaded(pending.pop_front().unwrap()).await?
+        let mut next = 0;
+        let mut retry = VecDeque::new();
+        let mut position = 0;
+        while next < parts || !retry.is_empty() || !pending.is_empty() {
+            while pending.len() < window && (!retry.is_empty() || next < parts) {
+                let (part, attempts) = retry.pop_front().unwrap_or_else(|| {
+                    next += 1;
+                    (next - 1, 0)
+                });
+                let offset = part * PART;
+                if position != offset {
+                    f.seek(SeekFrom::Start(offset as u64)).await?;
+                }
+                let len = PART.min(size - offset);
+                let (mut buf, start) = upload_request(id, part, parts, big, len);
+                let data = &mut buf[start..start + len];
+                f.read_exact(data).await?;
+                position = offset + len;
+                if !big && attempts == 0 {
+                    hash.update(&*data);
+                }
+                pending.push_back((part, attempts, link.enqueue(buf).await?));
             }
-            let len = PART.min(size - part * PART);
-            let (mut buf, start) = upload_request(id, part, parts, big, len);
-            let data = &mut buf[start..start + len];
-            f.read_exact(data).await?;
-            if !big {
-                hash.update(&*data);
+            let mut wait = 0;
+            // On a rate limit, finish collecting this burst before resubmitting
+            // missing file parts. Never automatically repeat messages.sendMedia.
+            while let Some((part, attempts, reply)) = pending.pop_front() {
+                if let Err(err) = uploaded(reply).await {
+                    let delay = flood_wait(&err).filter(|_| attempts < 3).ok_or(err)?;
+                    wait = wait.max(delay);
+                    retry.push_back((part, attempts + 1));
+                } else if wait == 0 {
+                    break;
+                }
             }
-            pending.push_back(link.enqueue(buf).await?);
-        }
-        for reply in pending {
-            uploaded(reply).await?
+            if wait > 0 {
+                window = (window / 2).max(1);
+                self.wait_for_transfer(wait).await?;
+            }
         }
         let name = path
             .file_name()
@@ -159,10 +189,13 @@ impl Client {
     }
 }
 impl Message {
+    /// Download a photo or document, returning `false` for unsupported media.
+    /// The destination is replaced only after the transfer completes.
     pub async fn download_media(&self, path: impl AsRef<Path>) -> Result<bool> {
         self.download_with_window(path, None).await
     }
-    /// Override download concurrency independently of uploads for this file.
+    /// Override download concurrency (1–16) independently of uploads for this file.
+    /// `None` uses the client window. Unknown-size files use one request at a time.
     pub async fn download_with_window(
         &self,
         path: impl AsRef<Path>,
@@ -276,7 +309,7 @@ impl Message {
                     pending.push_front(Chunk::Retry);
                     attempts += 1;
                     window = (window / 2).max(1);
-                    self.client.wait_for_download(wait).await?;
+                    self.client.wait_for_transfer(wait).await?;
                     continue;
                 }
             };
@@ -306,6 +339,20 @@ impl Message {
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+    #[test]
+    fn rate_limit_backoff_is_bounded() {
+        for (error, delay) in [
+            ("Telegram transport error -429", Some(30)),
+            ("420 FLOOD_WAIT_1", Some(1)),
+            ("420 FLOOD_WAIT_30", Some(30)),
+            ("420 FLOOD_WAIT_31", None),
+            ("420 FLOOD_WAIT_0", None),
+            ("Telegram transport error -404", None),
+            ("Telegram RPC timeout", None),
+        ] {
+            assert_eq!(flood_wait(&anyhow::anyhow!(error)), delay);
+        }
+    }
     fn dynamic(data: &[u8], big: bool) -> Result<Vec<u8>> {
         encode(
             &json!({"_":if big{"upload.saveBigFilePart"}else{"upload.saveFilePart"},

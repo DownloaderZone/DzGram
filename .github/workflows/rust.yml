@@ -9,6 +9,22 @@ permissions:
   contents: read
 
 jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: python tools/generate_docs.py --check
+      - run: cargo doc --locked --no-deps -p dzgram
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dzgram-rustdoc
+          path: target/doc/
+
   native:
     strategy:
       fail-fast: false

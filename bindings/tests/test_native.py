@@ -1,4 +1,6 @@
+import ast
 import asyncio
+import inspect
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +12,32 @@ from dzgram import Client, FileId, FileUniqueId
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    def test_documented_signatures(self):
+        stub = Path(dzgram.__file__).with_name("_native.pyi")
+        for cls in ast.parse(stub.read_text(encoding="utf-8")).body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            native = getattr(dzgram, cls.name)
+            for method in cls.body:
+                if not isinstance(method, ast.FunctionDef):
+                    continue
+                with self.subTest(type=cls.name, method=method.name):
+                    params = inspect.signature(getattr(native, method.name)).parameters
+                    args = method.args
+                    self.assertEqual(list(params), [a.arg for a in args.args + args.kwonlyargs])
+                    self.assertEqual(
+                        [p.name for p in params.values() if p.kind == p.KEYWORD_ONLY],
+                        [a.arg for a in args.kwonlyargs],
+                    )
+                    defaults = [None] * (len(args.args) - len(args.defaults)) + args.defaults
+                    for p, value in zip(params.values(), defaults + args.kw_defaults):
+                        expected = inspect.Parameter.empty if value is None else ast.literal_eval(value)
+                        # PyO3 displays Rust's String::new() as Ellipsis.
+                        if p.name == "caption" and p.default is Ellipsis:
+                            self.assertEqual(expected, "")
+                        else:
+                            self.assertEqual(p.default, expected)
+
     def test_public_imports(self):
         self.assertIs(Client, dzgram._native.Client)
         self.assertEqual(Client.__module__, "dzgram")
