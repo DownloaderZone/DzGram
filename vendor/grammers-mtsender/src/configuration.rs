@@ -57,9 +57,6 @@ pub struct ConnectionParams {
     /// Whether to connect via IPv6 instead of defaulting to IPv4.
     pub use_ipv6: bool,
 
-    /// Disable replacement when a separate session store owns the authorization.
-    pub replace_expired_key: bool,
-
     /// The retry policy to use when encountering errors after invoking a request.
     pub retry_policy: Box<dyn RetryPolicy>,
 
@@ -153,7 +150,6 @@ impl Default for ConnectionParams {
             system_lang_code,
             lang_code,
             use_ipv6: false,
-            replace_expired_key: true,
             #[cfg(feature = "proxy")]
             proxy_url: None,
             retry_policy: Box::new(super::AutoSleep::default()),

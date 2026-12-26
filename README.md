@@ -1,205 +1,93 @@
-<p align="center">
-    <a href="https://github.com/DownloaderZone/DzGram">
-        <img src="https://raw.githubusercontent.com/pyrogram/artwork/master/artwork/pyrogram-logo.png" alt="DzGram" width="128">
-    </a>
-    <br>
-    <b>Telegram MTProto API Framework for Python</b>
-    <br>
-    <a href="https://downloaderzone.github.io/DzGram/">
-        Documentation
-    </a>
-    •
-    <a href="https://github.com/DownloaderZone/DzGram/releases">
-        Releases
-    </a>
-    •
-    <a href="https://t.me/DZGramByDzone">
-        Channel
-    </a>
-    •
-    <a href="https://t.me/DzgramDiscussion">
-        Support
-    </a>
-</p>
+# DzGram for Rust and Python
 
-## DzGram
+The `dzgram` crate runs on Tokio and uses [Grammers](https://docs.rs/grammers-client/0.12.0/)
+for Telegram MTProto layer 240. Python imports the same client through PyO3.
+The wheel has no Python runtime dependencies.
 
-### Native Rust branch
+## Rust
 
-Build this branch with `python -m pip install .` using stable Rust and CPython.
-Use `from dzgram import Client, filters` for a named client, or
-`await Client.open(api_id, api_hash)` for the standalone Rust client.
-Both use Telegram layer 240. See [Rust and Python examples](RUST.md).
+Use current stable Rust. On Windows, use the MSVC toolchain with Visual Studio
+C++ Build Tools or the GNU toolchain with MinGW Binutils on `PATH`.
 
-> Elegant, modern and asynchronous Telegram MTProto API framework in Python for users and bots
-
-``` python
-from dzgram import Client, filters
-
-app = Client("my_account")
-
-
-@app.on_message(filters.private)
-async def hello(client, message):
-    await message.reply("Hello from Pyrogram!")
-
-
-app.run()
+```sh
+cargo test --locked
+cargo run --locked --example bot
 ```
 
-**DzGram** is a modern, elegant and asynchronous [MTProto API](https://github.com/DownloaderZone/DzGram)
-framework. It enables you to easily interact with the main Telegram API through a user account (custom client) or a bot
-identity (bot API alternative) using Python.
+The [example](examples/bot.rs) expects `TG_ID`, `TG_HASH`, and `TG_TOKEN` in
+the environment. Set these to your Telegram application ID, API hash, and
+bot token. It replies to `/ping`. For a separate Rust application, depend on
+`dzgram` by local path and use a Tokio runtime. `Client::raw()` gives access
+to the Grammers client, including `invoke` for typed RPCs under
+`dzgram::telegram::tl::functions`. `next_update()` yields all update types.
 
-### Key Features
+## Python
 
-- **Ready**: Install DzGram with pip and start building your applications right away.
-- **Easy**: Makes the Telegram API simple and intuitive, while still allowing advanced usages.
-- **Elegant**: Low-level details are abstracted and re-presented in a more convenient way.
-- **Fast**: Boosted up by [WarpCrypto](https://github.com/rjriajul/WarpCrypto), a high-performance cryptography library written in Rust.  
-- **Type-hinted**: Types and methods are all type-hinted, enabling excellent editor support.
-- **Async**: Fully asynchronous (also usable synchronously if wanted, for convenience).
-- **Powerful**: Full access to Telegram's API to execute any official client action and more.
+With Rust installed, run these commands at the repository root in a virtual
+environment (CPython 3.9+):
 
-### Installing
-
-``` bash
+```sh
 python -m pip install .
+python -m unittest discover -s bindings/tests
 ```
 
-### Transfer performance
+`Client.open` returns a native `Client`. It runs login, storage, networking,
+transfers and update processing in Rust. Use `next_message()` for incoming messages.
 
-Uploads use reusable, size-capped connection pools and burst dispatch. User and
-bot transfers adapt their request rate on successful parts and Telegram flood
-waits; Premium transfers skip client-side pacing while still respecting flood
-waits. Progress callbacks are called when the completed byte count changes.
-Downloads prefetch the first parallel wave while the initial chunk is in flight.
-Transfer connections use Telegram's advertised media endpoints, and
-TCP receive buffers assemble fragmented packets without repeatedly copying them.
-Bot uploads reuse the download connection pool. Bot pacing starts at 128 upload
-parts/second and 64 download chunks/second, increases on success, and applies
-Telegram flood cooldowns across the transfer's workers. Override the starting
-rates with `DZGRAM_BOT_UPLOAD_RATE` and `DZGRAM_BOT_DL_RATE`.
-Bot uploads start on the first ready connection and grow the pool in the
-background. Slow pool expansion does not delay upload completion. Bot upload
-progress callbacks are coalesced to at most ten intermediate reports per second,
-with a final completion report.
-Downloads request their first chunk on the authorized datacenter API session
-while the parallel media pool starts in the background. Enable INFO logging for
-`pyrogram.client` to see authorization readiness and first-response timings.
-Cold bot uploads can also send their first parts on the existing API connection.
-Downloads continue on the authorized connection if media pool setup is slow, then add
-media workers when those connections are ready. Bot rates ramp up by 16 upload
-parts/sec or 8 download chunks/sec per successful second, with flood backoff.
-Upload workers join as individual media connections become ready and stay active
-until queued parts are acknowledged. CDN downloads reuse Telegram's supplied
-hashes rather than fetching hashes again for every chunk.
-Bot uploads use two in-flight workers per connection and eight connections by
-default; tune these with `DZGRAM_BOT_UPLOAD_WORKERS` and
-`DZGRAM_BOT_UPLOAD_POOL`. Ready download connections join during pool startup.
-Upload chunks use a single-copy serialization fast path preserving the MTProto
-wire format. Crypto uses two to four worker threads by default; override this with
-`DZGRAM_CRYPTO_WORKERS` when tuning for your server.
+```python
+import asyncio
+import os
+from dzgram import Client
 
-Shared media connections allow at most six in-flight RPCs by default
-(`DZGRAM_MAX_INFLIGHT_MEDIA`, set it to `0` to disable the bound). This keeps
-simultaneous large uploads from
-multiplying unbounded writes on the same socket. A part that exhausts a
-connection's retries is resent through another ready pool connection (three
-attempts by default, `DZGRAM_UPLOAD_PART_RETRIES`). Worker shutdown is bounded,
-so a broken connection cannot leave `save_file()` stuck forever after the error.
-If parts stay unacknowledged, the upload fails after the no-progress timeout
-(120 seconds by default, `DZGRAM_UPLOAD_STALL_TIMEOUT`).
+async def main():
+    app = await Client.open(int(os.environ["TG_ID"]), os.environ["TG_HASH"],
+                            "python-bot.dzsession")
+    try:
+        await app.start_bot(os.environ["TG_TOKEN"])
+        while True:
+            message = await app.next_message()
+            if message.text == "/ping":
+                await message.reply("pong")
+    finally:
+        await app.close()
 
-`DZGRAM_MAX_READ_AHEAD` limits shared read-ahead slots per event loop (default
-128, minimum 1). Each prefetched download chunk uses one slot until written or
-consumed. Upload parts share this budget. Smaller values reduce buffering and
-can limit throughput on high-latency connections.
-
-Reconnects are paced at the client level. A media pool restart dials one
-connection at a time, spaced by `DZGRAM_CONNECT_MIN_INTERVAL` (0.25 seconds), and
-a transport error 429 from Telegram pauses every new connection until the flood
-window expires (`DZGRAM_CONNECT_FLOOD_BASE`, doubling up to
-`DZGRAM_CONNECT_MAX_BACKOFF`, 30 seconds). Each session runs at most one
-background reconnect; concurrent requests share its result instead of starting
-their own handshake cycle, and a failed cycle is not retried for
-`DZGRAM_RESTART_COOLDOWN` seconds. Automatic recovery makes
-`DZGRAM_RESTART_ATTEMPTS` start attempts (3 by default). This is what prevents a
-brief outage from turning into the "too many transport connections" loop that
-used to end in `Upload stalled while awaiting part acknowledgements`.
-
-Transports that go away mid-transfer are reported as retryable `OSError`s rather
-than leaking through as `'NoneType' object has no attribute 'write'`. A session
-only publishes a connection once it can send, sends always use the connection they
-validated, and a send on a closed or half-open transport triggers reconnect and
-part fail-over instead of aborting the upload.
-
-Flood waits are logged (`Upload flood wait ...`) together with the current adaptive
-rate, and every upload logs a summary (bytes, duration, MiB/s, final rate) at
-WARNING when floods occurred or DEBUG otherwise. The pacer is tunable per account
-class with `DZGRAM_*_UPLOAD_FLOOR` and `DZGRAM_*_UPLOAD_STEP` (bot, premium, user),
-plus shared `DZGRAM_UPLOAD_BACKOFF` (rate multiplier per flood, default 0.85) and
-`DZGRAM_UPLOAD_RECOVER` (seconds between successful-part rate increases, default
-0.5). A floor of 1 part/s is only ~0.5 MiB/s, so keep the floor at a sane
-throughput (defaults: 8 parts/s for bots, 4 for users) rather than 1.
-
-`AUTH_KEY_UNREGISTERED` on an existing user session means its saved authorization
-is no longer recognized by Telegram. Generate a new user session string and
-replace `USER_SESSION_STRING` in the application's saved configuration (including
-MongoDB when it overrides environment settings). Updating server RSA public keys
-cannot restore a revoked authorization. The bot must also have access to configured
-private chats; numeric chat IDs can be supplied as signed strings or integers.
-
-To compare client transfer performance on the same server, run `benchmark_transfer.py`
-in each library's environment with the same bot and file. Set `DZGRAM_API_ID`,
-`DZGRAM_API_HASH`, and `DZGRAM_BOT_TOKEN` through environment variables, then run:
-
-```bash
-python benchmark_transfer.py --chat -1001234567890 --message 42 --runs 2
-python benchmark_transfer.py --upload /path/to/file --runs 2
+asyncio.run(main())
 ```
 
-The JSON results separate first-progress latency, total time, and throughput
-after first progress; the second run measures warm connections. Upload tests
-upload file parts without posting a chat message. Progress callbacks only record
-timings, so Telegram status edits do not affect the comparison.
+For a user account, use a separate session and replace the bot login with:
 
-Connection counts can be tuned before starting your client:
+```python
+from getpass import getpass
 
-| Account | Upload pool | Download pool | Download workers per connection |
-| --- | --- | --- | --- |
-| User | `DZGRAM_UPLOAD_POOL` (16) | `DZGRAM_DL_POOL` (8) | `DZGRAM_DL_WORKERS` (4) |
-| Bot | `DZGRAM_BOT_UPLOAD_POOL` (8) | `DZGRAM_BOT_DL_POOL` (5) | `DZGRAM_BOT_DL_WORKERS` (3) |
-| Premium | `DZGRAM_PREMIUM_UPLOAD_POOL` (16) | `DZGRAM_PREMIUM_DL_POOL` (8) | `DZGRAM_PREMIUM_DL_WORKERS` (5) |
+if not await app.is_authorized():
+    await app.send_code(input("Phone with country code: "))
+    if not await app.sign_in(getpass("Telegram code: ")):
+        await app.check_password(getpass("Two-step verification password: "))
+```
 
-### API layer
+See the [Python signatures](dzgram/_native.pyi) for the native binding API.
+Chats accept usernames, `"me"`, `"self"`, or signed Bot API dialog IDs. If
+Telegram needs an access hash for a numeric ID, load dialogs or resolve a
+username first. Text defaults to plain text; `send_message` also accepts
+`parse_mode="html"` or `"markdown"`. `next_message()` consumes updates until
+it finds a new incoming message. Message dates are Unix seconds. Native
+operation errors surface as `RuntimeError`.
 
-DzGram targets Telegram layer 240, based on the
-[TGScheme Android preview](https://github.com/TGScheme/Schema/tree/c39f0abbf84b1f93337b114caed04a7b49f70950).
-The raw API includes agent settings and providers, SIM status and binding,
-masks, and map packs. `send_ephemeral_message(..., protect_content=True)`
-requests forwarding protection. Availability of preview methods depends on
-Telegram and the account.
+`FileId.decode(value)` and `FileUniqueId.decode(value)` read DzGram media
+IDs and `.encode()` serializes them again. `await app.send_cached_media(chat,
+file_id, caption)` reuses a valid photo or document reference without uploading
+the file again. A unique ID alone cannot be used to send media.
 
-Bot settings now use the real `bots.setBotSettings` RPC via
-`set_bot_settings`. The previous `get_my_settings`/`set_my_settings`/
-`get_bot_full_info` helpers and their `BotSettings`/`BotFullInfo` raw types were
-invented constructors that Telegram rejects with `INPUT_METHOD_INVALID`; they
-have been removed. `messages.getShareTheme` is present in the preview extract but
-still rejected by production, so `get_share_theme` keeps reading the theme from
-the full channel/user info.
+## Sessions and compatibility
 
-It also validates and normalises local photo uploads, converting unsupported
-image formats (for example GIF) and heavy lossless PNGs to JPEG when Pillow is
-available (installed with `dzgram[fast]`), fixing extensions such as
-`.jpe`/`.jfif` that Telegram refuses as photos, and capping oversized images the
-way the official clients do. Animated GIFs should still be sent with
-`send_animation`, which keeps them animated.
-
-### Resources
-
-- Check out [the docs](https://downloaderzone.github.io/DzGram/) (source in [`docs/`](docs/)) to learn more about
-DzGram, get started right away and discover more in-depth material for building your client applications. Build them
-locally with `cd docs && make html`.
-- Join the official [channel](https://t.me/DZGramByDzone) and stay tuned for news, updates and announcements.
-- Get help and discuss in the [support group](https://t.me/DzgramDiscussion).
+- Omit the session path for in-memory storage. Persistent sessions use a
+  `.dzsession` file containing **unencrypted authorization keys**. Keep it in
+  a private directory. Only one client may open the file at a time. `close()`
+  saves peer and update state and releases the lock. It does not log out.
+- Use a fresh path. The file format is incompatible with Pyrogram SQLite
+  sessions and session strings.
+- `dzgram.LAYER` comes from the [Telegram schema](vendor/grammers-tl-types/tl/api.tl).
+  `invoke_raw` takes a serialized TL function and returns raw response bytes.
+- For the previous Python implementation, including `Client("name")`, filters,
+  decorators, plugins and generated Python TL classes, use the
+  [dev branch](https://github.com/DownloaderZone/DzGram/tree/dev).

@@ -1,130 +1,25 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
 [project]
 name = "dzgram"
-dynamic = ["version"]
-description = "Async Telegram MTProto client with a Rust core and Python bindings"
-authors = [{ name = "Downloader Zone", email = "downloaderzone1@gmail.com" }]
-maintainers = [{ name = "Downloader Zone", email = "downloaderzone1@gmail.com" }]
-dependencies = ["pyaes>=1.6.1", "pysocks>=1.7.1", "warpcrypto>=2.1.0", "pillow>=10.0.0"]
+version = "3.0.0a1"
+description = "Async Telegram MTProto client powered by Rust"
+requires-python = ">=3.9"
 readme = "README.md"
 license = "LGPL-3.0-or-later"
-requires-python = ">=3.9"
-classifiers = [
-    "Development Status :: 5 - Production/Stable",
-    "Intended Audience :: Developers",
-    "Natural Language :: English",
-    "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)",
-    "Operating System :: OS Independent",
-    "Programming Language :: Python",
-    "Programming Language :: Rust",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15",
-    "Programming Language :: Python :: Implementation",
-    "Programming Language :: Python :: Implementation :: CPython",
-    "Topic :: Internet",
-    "Topic :: Communications",
-    "Topic :: Communications :: Chat",
-    "Topic :: Software Development :: Libraries",
-    "Topic :: Software Development :: Libraries :: Python Modules",
-    "Topic :: Software Development :: Libraries :: Application Frameworks",
-]
-keywords = ["telegram chat messenger mtproto api client library python"]
-
-[tool.hatch.version]
-path = "pyrogram/__init__.py"
-
-# Used to call hatch_build.py
-[tool.hatch.build.hooks.custom]
+license-files = ["COPYING", "COPYING.lesser", "NOTICE", "vendor/LICENSE-MIT"]
 
 [project.urls]
-Homepage = "https://github.com/DownloaderZone/DzGram"
-Tracker = "https://github.com/DownloaderZone/DzGram/issues"
-community = "https://t.me/DZGramByDzone"
-Support = "https://t.me/DzgramDiscussion"
-Source = "https://github.com/DownloaderZone/DzGram"
-Documentation = "https://github.com/DownloaderZone/DzGram"
+Repository = "https://github.com/DownloaderZone/DzGram"
 
-[build-system]
-requires = ["hatchling>=1.33.0", "maturin>=1.9,<2"]
-build-backend = "hatchling.build"
-
-[tool.hatch.metadata]
-allow-direct-references = true
-
-[tool.hatch.build]
-include = ["pyrogram/py.typed", "dzgram/py.typed"]
-exclude = ["tests", "docs", "requirements.lock", "requirements-dev.lock", ".github", ".gitignore"]
-
-[tool.hatch.build.targets.sdist]
-include = [
-    "compiler",
-    "pyrogram",
-    "dzgram",
-    "Cargo.toml",
-    "Cargo.lock",
-    "src",
-    "bindings/src",
-    "bindings/Cargo.toml",
-    "bindings/pyproject.toml",
-    "vendor",
-    "RUST.md",
-    "hatch_build.py",
-    "NOTICE",
-    "COPYING",
-    "COPYING.lesser",
-]
-exclude = [
-    "**/__pycache__/**",
-    "**/*.pyc",
-    "**/*.pyd",
-    "**/*.so",
-    ".github/",
-    "docs/",
-    "tests/",
-    ".editorconfig",
-    ".gitignore",
-    ".pre-commit-config.yaml",
-    "CODE_OF_CONDUCT.rst",
-    "CONTRIBUTING.rst",
-    "requirements.lock",
-    "requirements-dev.lock",
-    ".gitignore",
-]
-
-[tool.hatch.build.targets.wheel]
-ignore-vcs = true
-packages = ["pyrogram", "dzgram"]
-exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyd", "**/*.so"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"vendor/LICENSE-MIT" = "dzgram/licenses/grammers-MIT.txt"
-
-[project.optional-dependencies]
-dev = [
-    "keyring>=25.7.0",
-    "hatch>=1.18.2",
-    "pytest>=9.0.0",
-    "pytest-asyncio>=1.4.1",
-    "pytest-cov>=7.0.0",
-    "twine>=7.0.0"
-]
-
-docs = [
-    "sphinx>=9.2.0",
-    "furo>=2025.12.19",
-    "sphinx-copybutton>=0.5.2",
-    "sphinx-design>=0.7.0",
-]
-
-fast = [
-    "warpcrypto>=2.1.0",
-    "uvloop>=0.23.0"
-]
+[tool.maturin]
+manifest-path = "bindings/Cargo.toml"
+module-name = "dzgram._native"
+python-source = "."
+locked = true
+exclude = ["**/__pycache__/**", "**/*.pyc"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["bindings/tests"]

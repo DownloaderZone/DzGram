@@ -457,9 +457,7 @@ impl SenderPoolRunner {
 
         let enums::Config::Config(remote_config) = match sender.invoke(&init_connection).await {
             Ok(config) => config,
-            Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 }))
-                if self.connection_params.replace_expired_key =>
-            {
+            Err(InvocationError::Transport(transport::Error::BadStatus { status: 404 })) => {
                 sender = connect(transport(), addr()).await?;
                 sender.invoke(&init_connection).await?
             }

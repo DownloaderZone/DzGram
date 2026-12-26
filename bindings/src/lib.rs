@@ -1,4 +1,3 @@
-mod transport;
 use dzgram::{InputMessage, Result};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -241,7 +240,7 @@ impl Message {
     }
 }
 
-#[pyclass(frozen, module = "dzgram", name = "NativeClient")]
+#[pyclass(frozen, module = "dzgram")]
 struct Client(Arc<dzgram::Client>);
 
 #[pymethods]
@@ -438,7 +437,6 @@ impl Client {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<transport::Transport>()?;
     module.add("LAYER", dzgram::telegram::tl::LAYER)?;
     module.add_class::<FileId>()?;
     module.add_class::<FileUniqueId>()?;

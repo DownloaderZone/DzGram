@@ -61,7 +61,7 @@ fn find_layer(file: &str) -> io::Result<Option<i32>> {
 }
 
 fn main() -> std::io::Result<()> {
-    const API: &str = "../../compiler/api/source/main_api.tl";
+    const API: &str = "tl/api.tl";
     println!("cargo:rerun-if-changed={API}");
     println!("cargo:rerun-if-changed=tl/mtproto.tl");
     let layer = match find_layer(API)? {

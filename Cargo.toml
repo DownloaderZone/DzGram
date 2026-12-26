@@ -11,8 +11,8 @@ edition = "2024"
 license = "LGPL-3.0-or-later"
 description = "Asynchronous Telegram MTProto client for DzGram"
 repository = "https://github.com/DownloaderZone/DzGram"
-readme = "RUST.md"
-include = ["src/**/*.rs", "examples/*.rs", "tests/native.rs", "RUST.md", "COPYING", "COPYING.lesser", "NOTICE"]
+readme = "README.md"
+include = ["src/**/*.rs", "examples/*.rs", "tests/native.rs", "README.md", "COPYING", "COPYING.lesser", "NOTICE"]
 
 [dependencies]
 anyhow = "1"
