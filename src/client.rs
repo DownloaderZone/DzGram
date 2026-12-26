@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, SemaphorePermit, mpsc, watch};
 
 pub const CHANNEL: i64 = 1_000_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,11 +109,26 @@ struct Inner {
     stop: watch::Sender<bool>,
     tx: mpsc::Sender<Result<V>>,
     inbox: AsyncMutex<Inbox>,
+    transfers: Semaphore,
+    transfer_window: usize,
 }
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 impl Client {
     pub async fn open(api_id: i32, api_hash: String, path: Option<PathBuf>) -> Result<Self> {
+        Self::open_with_window(api_id, api_hash, path, 8).await
+    }
+    /// Number of concurrent 512 KiB requests per transfer. Four files may run at once.
+    pub async fn open_with_window(
+        api_id: i32,
+        api_hash: String,
+        path: Option<PathBuf>,
+        transfer_window: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=16).contains(&transfer_window),
+            "transfer_window must be between 1 and 16"
+        );
         ensure!(
             api_id > 0 && !api_hash.trim().is_empty(),
             "invalid API credentials"
@@ -124,6 +139,8 @@ impl Client {
             api: api_id,
             hash: api_hash,
             store,
+            transfers: Semaphore::new(4),
+            transfer_window,
             links: Mutex::default(),
             login: AsyncMutex::new(Login::Idle),
             stop: watch::channel(false).0,
@@ -141,6 +158,7 @@ impl Client {
     }
     pub async fn close(&self) -> Result<()> {
         self.0.stop.send_replace(true);
+        self.0.transfers.close();
         self.0.links.lock().unwrap().clear();
         self.0.store.save(true)
     }
@@ -150,7 +168,13 @@ impl Client {
     pub(crate) fn me(&self) -> Option<PeerId> {
         self.0.store.data.lock().unwrap().me.map(PeerId)
     }
-    fn link(&self, dc: i32) -> Result<Arc<Link>> {
+    pub(crate) async fn transfer(&self) -> Result<(SemaphorePermit<'_>, usize)> {
+        Ok((
+            self.0.transfers.acquire().await.context("client closed")?,
+            self.0.transfer_window,
+        ))
+    }
+    pub(crate) fn link(&self, dc: i32) -> Result<Arc<Link>> {
         let mut links = self.0.links.lock().unwrap();
         ensure!(!*self.0.stop.borrow(), "client closed");
         Ok(links
@@ -503,7 +527,7 @@ impl Client {
                 }
                 return Ok(update);
             }
-            let v = tokio::select! {
+            let mut v = tokio::select! {
                 _=stop.changed()=>bail!("client closed"),
                 packet=inbox.rx.recv()=>match packet.context("updates closed")?{
                     Ok(v)=>v,
@@ -514,9 +538,11 @@ impl Client {
             self.remember(&v);
             match kind(&v) {
                 "updates" | "updatesCombined" => {
-                    inbox.pending.extend(list(&v["updates"]).iter().cloned())
+                    if let V::Array(items) = v["updates"].take() {
+                        inbox.pending.extend(items)
+                    }
                 }
-                "updateShort" => inbox.pending.push_back(v["update"].clone()),
+                "updateShort" => inbox.pending.push_back(v["update"].take()),
                 "updatesTooLong" => inbox.catch_up = true,
                 _ => inbox.pending.push_back(v),
             }
@@ -528,6 +554,51 @@ impl Client {
 mod tests {
     use super::*;
     use crate::InputMessage;
+    #[tokio::test]
+    async fn download_orders_replies_and_preserves_destination_on_failure() -> Result<()> {
+        let client = Client::open_with_window(1, "test".into(), None, 2).await?;
+        let (link, mut requests) = Link::channel();
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("output");
+        let part = 512 * 1024;
+        for fail in [true, false] {
+            std::fs::write(&path, b"original")?;
+            client.0.tx.try_send(Ok(json!({"_":"updateNewMessage","message":{"_":"message","id":13,"peer_id":{"_":"peerUser","user_id":9},
+                "media":{"_":"messageMediaDocument","document":{"_":"document","id":4,"access_hash":23,"file_reference":"","size":part+3,"dc_id":2}}}}))).unwrap();
+            let msg = client.next_message().await?;
+            let output = path.clone();
+            let transfer = tokio::spawn(async move { msg.download_media(output).await });
+            let mut batch = vec![];
+            for offset in [0, part] {
+                let (body, reply) =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), requests.recv())
+                        .await?
+                        .unwrap();
+                assert_eq!(decode(&body)?["offset"], offset);
+                batch.push(reply);
+            }
+            let chunk = |data: &[u8]| {
+                encode(
+                    &json!({"_":"upload.file","type":{"_":"storage.fileUnknown"},"mtime":0,"bytes":binary(data)}),
+                )
+            };
+            let last = if fail { &b"xy"[..] } else { &b"xyz"[..] };
+            batch.pop().unwrap().send(chunk(last)).unwrap();
+            batch.pop().unwrap().send(chunk(&vec![7; part])).unwrap();
+            let result = transfer.await?;
+            if fail {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&path)?, b"original");
+            } else {
+                assert!(result?);
+                let data = std::fs::read(&path)?;
+                assert_eq!(&data[..part], vec![7; part]);
+                assert_eq!(&data[part..], b"xyz");
+            }
+        }
+        client.close().await
+    }
     #[tokio::test]
     async fn bot_redirect_and_update_recovery() -> Result<()> {
         let dir = tempfile::tempdir()?;

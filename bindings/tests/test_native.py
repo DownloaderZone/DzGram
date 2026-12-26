@@ -46,6 +46,14 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             reopened = await Client.open(1, "hash", path)
             await reopened.close()
 
+    async def test_transfer_window(self):
+        for n in (1, 16):
+            client = await Client.open(1, "hash", transfer_window=n)
+            await client.close()
+        for n in (0, 17):
+            with self.assertRaisesRegex(RuntimeError, "transfer_window"):
+                await Client.open(1, "hash", transfer_window=n)
+
     async def test_invalid_session_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             for suffix in (".session", ".dzsession"):

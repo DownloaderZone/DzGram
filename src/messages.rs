@@ -1,6 +1,7 @@
 use crate::{CHANNEL, Client, PeerId, PeerRef, Result, tl::*, wire::random_id};
 use anyhow::{Context, ensure};
 use serde_json::{Value as V, json};
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub struct InputMessage {
@@ -127,18 +128,21 @@ impl InputMessage {
 #[derive(Clone)]
 pub struct Message {
     pub(crate) client: Client,
-    pub(crate) value: V,
+    value: Arc<V>,
     peer: PeerId,
 }
 impl Message {
     fn parse(client: &Client, value: &V) -> Option<Self> {
-        if !matches!(kind(value), "message" | "messageService") {
+        Self::from_value(client, value.clone())
+    }
+    fn from_value(client: &Client, value: V) -> Option<Self> {
+        if !matches!(kind(&value), "message" | "messageService") {
             return None;
         }
         Some(Self {
             client: client.clone(),
-            value: value.clone(),
             peer: PeerId::parse(&value["peer_id"])?,
+            value: Arc::new(value),
         })
     }
     pub fn id(&self) -> i32 {
@@ -219,7 +223,7 @@ impl Client {
         loop {
             let mut u = self.next_update().await?;
             let value = match kind(&u) {
-                "updateNewMessage" | "updateNewChannelMessage" => &u["message"],
+                "updateNewMessage" | "updateNewChannelMessage" => u["message"].take(),
                 "updateShortChatMessage" | "updateShortMessage" => {
                     if u["chat_id"].is_number() {
                         u["peer_id"] = json!({"_":"peerChat","chat_id":u["chat_id"]});
@@ -228,11 +232,11 @@ impl Client {
                         u["peer_id"] = json!({"_":"peerUser","user_id":u["user_id"]})
                     }
                     u["_"] = json!("message");
-                    &u
+                    u
                 }
                 _ => continue,
             };
-            if let Some(m) = Message::parse(self, value)
+            if let Some(m) = Message::from_value(self, value)
                 && !m.outgoing()
             {
                 return Ok(m);
@@ -267,7 +271,7 @@ impl Client {
             if let Some(id) = msg.reply {
                 r["reply_to"] = json!({"reply_to_msg_id":id})
             }
-            return Message::parse(self, &r).context("invalid sent message");
+            return Message::from_value(self, r).context("invalid sent message");
         }
         let sent = list(&r["updates"])
             .iter()
@@ -285,8 +289,10 @@ impl Client {
         let peer = self.resolve_peer(chat).await?.input();
         let mut offset = 0;
         while out.len() < limit {
-            let r=self.invoke(&json!({"_":"messages.getHistory","peer":peer,"offset_id":offset,"offset_date":0,"add_offset":0,"limit":(limit-out.len()).min(100),"max_id":0,"min_id":0,"hash":0})).await?;
-            let items = list(&r["messages"]);
+            let mut r=self.invoke(&json!({"_":"messages.getHistory","peer":peer,"offset_id":offset,"offset_date":0,"add_offset":0,"limit":(limit-out.len()).min(100),"max_id":0,"min_id":0,"hash":0})).await?;
+            let V::Array(items) = r["messages"].take() else {
+                break;
+            };
             let Some(last) = items.last() else { break };
             let next = num(&last["id"])?;
             if next == offset {
@@ -295,8 +301,8 @@ impl Client {
             offset = next;
             out.extend(
                 items
-                    .iter()
-                    .filter_map(|m| Message::parse(self, m))
+                    .into_iter()
+                    .filter_map(|m| Message::from_value(self, m))
                     .take(limit - out.len()),
             );
             if kind(&r) == "messages.messages" {
@@ -321,18 +327,23 @@ impl Client {
             } else {
                 json!({"_":"messages.getMessages","id":ids})
             };
-            let r = self.invoke(&query).await?;
+            let mut r = self.invoke(&query).await?;
             let dest = if peer.id.0 == 0 {
                 self.me()
             } else {
                 Some(peer.id)
             };
-            out.extend(chunk.iter().map(|id| {
-                list(&r["messages"])
-                    .iter()
-                    .find(|m| m["id"] == *id && PeerId::parse(&m["peer_id"]) == dest)
-                    .and_then(|m| Message::parse(self, m))
-            }));
+            let mut by_id = HashMap::with_capacity(chunk.len());
+            if let V::Array(items) = r["messages"].take() {
+                for value in items {
+                    if let Some(m) = Message::from_value(self, value)
+                        && Some(m.peer) == dest
+                    {
+                        by_id.insert(m.id(), m);
+                    }
+                }
+            }
+            out.extend(chunk.iter().map(|id| by_id.get(id).cloned()));
         }
         Ok(out)
     }

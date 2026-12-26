@@ -1,14 +1,71 @@
 use crate::{Client, InputMessage, Message, Result, tl::*, wire::random_id};
 use anyhow::{Context, ensure};
 use md5::{Digest, Md5};
-use serde_json::{Value as V, json};
-use std::path::Path;
+use serde_json::json;
+use std::{collections::VecDeque, path::Path};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
 const PART: usize = 512 * 1024;
+
+// Reserve the TL header, then read straight into the request's payload.
+fn upload_request(id: i64, part: usize, total: usize, big: bool, len: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(len + 28);
+    let tag = if big { 0xde7b673du32 } else { 0xb304a621 };
+    out.extend(tag.to_le_bytes());
+    out.extend(id.to_le_bytes());
+    out.extend((part as i32).to_le_bytes());
+    if big {
+        out.extend((total as i32).to_le_bytes())
+    }
+    if len < 254 {
+        out.push(len as u8)
+    } else {
+        out.extend(((len as u32) << 8 | 254).to_le_bytes())
+    }
+    let start = out.len();
+    out.resize((start + len).next_multiple_of(4), 0);
+    (out, start)
+}
+fn download_request(location: &[u8], offset: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(location.len() + 20);
+    out.extend(0xbe5335beu32.to_le_bytes());
+    out.extend(0i32.to_le_bytes());
+    out.extend(location);
+    out.extend(offset.to_le_bytes());
+    out.extend((PART as i32).to_le_bytes());
+    out
+}
+fn payload(response: &[u8]) -> Result<&[u8]> {
+    let mut c = Cursor::from_slice(response);
+    let tag = c.int()? as u32;
+    ensure!(
+        tag == 0x096a18d5,
+        "unsupported download response {}",
+        name_for_id(tag)
+    );
+    ensure!(
+        name_for_id(c.int()? as u32).starts_with("storage.file"),
+        "invalid file type"
+    );
+    c.int()?; // mtime
+    let data = c.blob()?;
+    ensure!(
+        data.len() <= PART && c.rest().is_empty(),
+        "invalid file part"
+    );
+    Ok(data)
+}
+type Reply = tokio::sync::oneshot::Receiver<Result<Vec<u8>>>;
+async fn uploaded(reply: Reply) -> Result<()> {
+    ensure!(
+        reply.await.context("upload interrupted")?? == 0x997275b5u32.to_le_bytes(),
+        "file part rejected"
+    );
+    Ok(())
+}
 impl Client {
     pub async fn send_file(
         &self,
@@ -18,6 +75,7 @@ impl Client {
         photo: bool,
     ) -> Result<Message> {
         let peer = self.resolve_peer(chat).await?;
+        let (_permit, window) = self.transfer().await?;
         let mut f = File::open(path).await?;
         let size = usize::try_from(f.metadata().await?.len())?;
         let parts = size.div_ceil(PART);
@@ -25,16 +83,23 @@ impl Client {
         let big = size > 10 * 1024 * 1024;
         let id = random_id();
         let mut hash = Md5::new();
-        let mut buf = vec![0u8; PART];
+        let mut pending = VecDeque::with_capacity(window);
+        let link = self.link(self.home())?;
         for part in 0..parts {
-            let data = &mut buf[..PART.min(size - part * PART)];
+            if pending.len() == window {
+                uploaded(pending.pop_front().unwrap()).await?
+            }
+            let len = PART.min(size - part * PART);
+            let (mut buf, start) = upload_request(id, part, parts, big, len);
+            let data = &mut buf[start..start + len];
             f.read_exact(data).await?;
             if !big {
                 hash.update(&*data);
             }
-            let query = json!({"_":if big{"upload.saveBigFilePart"}else{"upload.saveFilePart"},
-                "file_id":id,"file_part":part,"file_total_parts":parts,"bytes":binary(data)});
-            ensure!(self.invoke(&query).await? == true, "file part rejected");
+            pending.push_back(link.enqueue(buf).await?);
+        }
+        for reply in pending {
+            uploaded(reply).await?
         }
         let name = path
             .file_name()
@@ -49,8 +114,9 @@ impl Client {
         self.send(peer, InputMessage::new().text(caption).media(media))
             .await
     }
-    async fn download_part(&self, dc: i32, query: &V) -> Result<V> {
-        match self.rpc_at(dc, query).await {
+    async fn first_remote_part(&self, dc: i32, location: &[u8]) -> Result<Vec<u8>> {
+        let link = self.link(dc)?;
+        match link.invoke(download_request(location, 0)).await {
             Err(e)
                 if dc != self.home() && e.to_string().starts_with("401 AUTH_KEY_UNREGISTERED") =>
             {
@@ -62,7 +128,7 @@ impl Client {
                     &json!({"_":"auth.importAuthorization","id":auth["id"],"bytes":auth["bytes"]}),
                 )
                 .await?;
-                self.rpc_at(dc, query).await
+                link.invoke(download_request(location, 0)).await
             }
             result => result,
         }
@@ -73,8 +139,13 @@ impl Message {
         let Some(media) = self.media() else {
             return Ok(false);
         };
-        let (item, location, thumb) = if kind(&media["document"]) == "document" {
-            (&media["document"], "inputDocumentFileLocation", "")
+        let (item, location, thumb, expected) = if kind(&media["document"]) == "document" {
+            (
+                &media["document"],
+                "inputDocumentFileLocation",
+                "",
+                media["document"]["size"].as_u64(),
+            )
         } else if kind(&media["photo"]) == "photo" {
             let photo = &media["photo"];
             let Some(size) = list(&photo["sizes"]).iter().rev().find(|s| {
@@ -89,46 +160,124 @@ impl Message {
                 photo,
                 "inputPhotoFileLocation",
                 size["type"].as_str().context("missing photo size")?,
+                size["size"]
+                    .as_u64()
+                    .or_else(|| list(&size["sizes"]).last()?.as_u64()),
             )
         } else {
             return Ok(false);
         };
         let dc = i32::try_from(num(&item["dc_id"])?)?;
         let location = json!({"_":location,"id":item["id"],"access_hash":item["access_hash"],"file_reference":item["file_reference"],"thumb_size":thumb});
+        let location = encode(&location)?;
+        let (_permit, window) = self.client.transfer().await?;
+        let link = self.client.link(dc)?;
         let path = std::path::absolute(path)?;
         let (f, temp) =
             tempfile::NamedTempFile::new_in(path.parent().context("missing parent directory")?)?
                 .into_parts();
         let mut file = File::from_std(f);
-        let mut offset = 0u64;
-        loop {
-            let r = self
-                .client
-                .download_part(
-                    dc,
-                    &json!({"_":"upload.getFile","location":location,"offset":offset,"limit":PART}),
-                )
-                .await?;
-            ensure!(
-                kind(&r) == "upload.file",
-                "unsupported download response {}",
-                kind(&r)
-            );
-            let chunk = bytes(&r["bytes"])?;
-            ensure!(chunk.len() <= PART, "oversized file part");
-            file.write_all(&chunk).await?;
-            offset += chunk.len() as u64;
-            if chunk.len() < PART || item["size"] == offset {
+        // Establish authorization on a secondary DC before queuing more work.
+        let mut first = if dc != self.client.home() {
+            Some(self.client.first_remote_part(dc, &location).await?)
+        } else {
+            None
+        };
+        let mut next = if first.is_some() { PART as u64 } else { 0 };
+        let window = if expected.is_some() { window } else { 1 };
+        let mut pending = VecDeque::with_capacity(window);
+        let mut written = 0u64;
+        while expected != Some(written) {
+            while pending.len() + usize::from(first.is_some()) < window
+                && expected.is_none_or(|n| next < n)
+            {
+                pending.push_back(link.enqueue(download_request(&location, next)).await?);
+                next += PART as u64;
+            }
+            // Correlation happens in the transport. Consume receivers in file order.
+            let response = match first.take() {
+                Some(r) => r,
+                None => pending
+                    .pop_front()
+                    .context("missing file part")?
+                    .await
+                    .context("download interrupted")??,
+            };
+            let chunk = payload(&response)?;
+            if let Some(size) = expected {
+                ensure!(
+                    chunk.len() as u64 == (size - written).min(PART as u64),
+                    "incomplete download"
+                );
+            }
+            file.write_all(chunk).await?;
+            written += chunk.len() as u64;
+            if chunk.len() < PART {
                 break;
             }
         }
-        ensure!(
-            item["size"].as_u64().is_none_or(|n| n == offset),
-            "incomplete download"
-        );
         file.flush().await?;
         drop(file);
         temp.persist(path)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+    fn dynamic(data: &[u8], big: bool) -> Result<Vec<u8>> {
+        encode(
+            &json!({"_":if big{"upload.saveBigFilePart"}else{"upload.saveFilePart"},
+            "file_id":123,"file_part":2,"file_total_parts":33,"bytes":binary(data)}),
+        )
+    }
+    fn direct(data: &[u8], big: bool) -> Vec<u8> {
+        let (mut body, start) = upload_request(123, 2, 33, big, data.len());
+        body[start..start + data.len()].copy_from_slice(data);
+        body
+    }
+    #[test]
+    fn binary_requests_match_layer_schema() -> Result<()> {
+        for len in [1, 2, 3, 4, 253, 254, 255, 256, PART] {
+            let data = vec![0xa3; len];
+            for big in [true, false] {
+                assert_eq!(direct(&data, big), dynamic(&data, big)?)
+            }
+            let response = encode(
+                &json!({"_":"upload.file","mtime":1,"type":{"_":"storage.fileMp4"},"bytes":binary(&data)}),
+            )?;
+            assert_eq!(payload(&response)?, data);
+            assert!(payload(&response[..response.len() - 1]).is_err());
+        }
+        let location = json!({"_":"inputDocumentFileLocation","id":1,"access_hash":2,"file_reference":"AA==","thumb_size":""});
+        let query = json!({"_":"upload.getFile","location":location,"offset":PART,"limit":PART});
+        assert_eq!(
+            download_request(&encode(&location)?, PART as u64),
+            encode(&query)?
+        );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "manual encoding benchmark"]
+    fn bench_encoding() -> Result<()> {
+        let data = vec![0x35; PART];
+        assert_eq!(dynamic(&data, true)?, direct(&data, true));
+        for binary in [false, true] {
+            let start = Instant::now();
+            for _ in 0..256 {
+                black_box(if binary {
+                    direct(black_box(&data), true)
+                } else {
+                    dynamic(black_box(&data), true)?
+                });
+            }
+            println!(
+                "binary={binary}: {:.2} MiB/s",
+                128.0 / start.elapsed().as_secs_f64()
+            );
+        }
+        Ok(())
     }
 }

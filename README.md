@@ -84,18 +84,43 @@ IDs and `.encode()` serializes them again. `await app.send_cached_media(chat,
 file_id, caption)` reuses a valid photo or document reference without uploading
 the file again. A unique ID alone cannot be used to send media.
 
+## Transfer performance
+
+The Rust transport tracks up to 32 outstanding requests per datacenter.
+Uploads and known-size downloads use eight 512 KiB parts in flight by default.
+Four file operations can run concurrently per client; additional files wait.
+Unknown-size downloads use one request at a time to detect the end safely.
+
+```python
+app = await Client.open(api_id, api_hash, "bot.dzsession", transfer_window=8)
+```
+
+`transfer_window` accepts 1–16. In Rust use `Client::open_with_window`.
+Start with 8, lower it for memory-constrained hosts, or try 16 on a
+high-latency link. Each extra slot can hold another 512 KiB of file data
+per transfer, plus transport buffers. The window does not bypass Telegram limits.
+
+To compare local binary encoding and encrypted loopback throughput:
+
+```sh
+cargo test --release --locked --lib bench_ -- --ignored --nocapture --test-threads=1
+```
+
+The loopback test sends 64 encrypted 512 KiB requests and delays each reply
+by 30 ms. Actual Telegram throughput also depends on routing and server limits.
+
 ## Sessions and compatibility
 
 - Omit the session path for in-memory storage. Persistent sessions use a
   `.dzsession` file containing **unencrypted authorization keys**. Keep it in
   a private directory. Only one client may open the file at a time. `close()`
   saves peer and update state and releases the lock. It does not log out.
-- Sessions created by `3.0.0a2` remain compatible. Use a fresh path for older
+- Sessions created by `3.0.0a2` and later remain compatible. Use a fresh path for older
   `.dzsession` files, Pyrogram SQLite sessions and session strings.
 - `dzgram.LAYER` matches the [Telegram schema](src/api.tl).
   `invoke_raw` takes a serialized TL function and returns raw response bytes.
 - The client uses direct IPv4 TCP connections to production datacenters.
-  Transfers are sequential. Account update recovery uses `updates.getDifference`;
+  Account update recovery uses `updates.getDifference`;
   channel-specific gap recovery and CDN redirects are not implemented.
 - For the previous Python implementation, including `Client("name")`, filters,
   decorators, plugins and generated Python TL classes, use the

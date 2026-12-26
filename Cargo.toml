@@ -16,6 +16,7 @@ include = ["src/**", "examples/*.rs", "tests/native.rs", "README.md", "COPYING",
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
+bytes = "1"
 crypto-bigint = { version = "0.6.1", default-features = false }
 getrandom = "0.4"
 num-prime = { version = "0.7", default-features = false }

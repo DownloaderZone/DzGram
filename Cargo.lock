@@ -171,6 +171,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "bytes",
  "crypto-bigint",
  "flate2",
  "getrandom 0.4.4",

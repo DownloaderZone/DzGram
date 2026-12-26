@@ -246,16 +246,18 @@ struct Client(Arc<dzgram::Client>);
 #[pymethods]
 impl Client {
     #[staticmethod]
-    #[pyo3(signature=(api_id, api_hash, session=None))]
+    #[pyo3(signature=(api_id, api_hash, session=None, *, transfer_window=8))]
     fn open(
         py: Python<'_>,
         api_id: i32,
         api_hash: String,
         session: Option<PathBuf>,
+        transfer_window: usize,
     ) -> Awaitable<'_> {
         run(py, async move {
             Ok(Self(Arc::new(
-                dzgram::Client::open(api_id, api_hash, session).await?,
+                dzgram::Client::open_with_window(api_id, api_hash, session, transfer_window)
+                    .await?,
             )))
         })
     }

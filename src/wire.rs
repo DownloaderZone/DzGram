@@ -2,9 +2,11 @@
 use crate::crypto::{AuthKey, random_array};
 use crate::{Result, auth, storage::Store, tl::*};
 use anyhow::{Context, bail, ensure};
+use bytes::{Buf, BytesMut};
 use serde_json::{Value as V, json};
 use std::{
-    collections::VecDeque,
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
     io::Read,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,7 +15,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
-    time::timeout,
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 const MAX: usize = 16 * 1024 * 1024;
@@ -36,7 +38,7 @@ pub struct Socket {
     stream: TcpStream,
     offset: i64,
     last: i64,
-    buffer: Vec<u8>,
+    buffer: BytesMut,
 }
 impl Socket {
     pub fn synchronize(&mut self, seconds: i64) {
@@ -56,7 +58,7 @@ impl Socket {
         Ok(())
     }
     // Preserve partial frames if an outgoing request wins the idle select.
-    async fn receive(&mut self) -> Result<Vec<u8>> {
+    async fn receive(&mut self) -> Result<BytesMut> {
         loop {
             if self.buffer.len() >= 4 {
                 let len = u32::from_le_bytes(self.buffer[..4].try_into()?) as usize;
@@ -65,8 +67,8 @@ impl Socket {
                     "invalid frame length"
                 );
                 if self.buffer.len() >= 4 + len {
-                    let frame = self.buffer[4..4 + len].to_vec();
-                    self.buffer.drain(..4 + len);
+                    self.buffer.advance(4);
+                    let frame = self.buffer.split_to(len);
                     if len == 4 {
                         bail!(
                             "Telegram transport error {}",
@@ -76,10 +78,14 @@ impl Socket {
                     return Ok(frame);
                 }
             }
-            let mut buf = [0; 8192];
-            let n = self.stream.read(&mut buf).await?;
+            let target = if self.buffer.len() >= 4 {
+                4 + u32::from_le_bytes(self.buffer[..4].try_into()?) as usize
+            } else {
+                8192
+            };
+            self.buffer.reserve(target - self.buffer.len());
+            let n = self.stream.read_buf(&mut self.buffer).await?;
             ensure!(n > 0, "Telegram disconnected");
-            self.buffer.extend(&buf[..n])
         }
     }
     pub async fn plain(&mut self, query: V) -> Result<V> {
@@ -109,21 +115,20 @@ struct Connection {
     updates: mpsc::Sender<Result<V>>,
 }
 enum Event {
-    Reply(Result<Vec<u8>>),
-    Retry,
-    Other,
+    Reply(i64, Result<Vec<u8>>),
+    Retry(i64),
 }
-fn unpack(body: &[u8]) -> Result<Vec<u8>> {
+fn unpack(body: &[u8]) -> Result<Cow<'_, [u8]>> {
     let mut c = Cursor::from_slice(body);
     if c.int()? as u32 != 0x3072cfa1 {
-        return Ok(body.to_vec());
+        return Ok(Cow::Borrowed(body));
     }
     let mut data = vec![];
     flate2::read::GzDecoder::new(c.blob()?)
         .take(MAX as u64 + 1)
         .read_to_end(&mut data)?;
     ensure!(data.len() <= MAX, "oversized gzip response");
-    Ok(data)
+    Ok(Cow::Owned(data))
 }
 impl Connection {
     async fn connect(
@@ -140,7 +145,7 @@ impl Connection {
             stream,
             last: 0,
             offset: 0,
-            buffer: vec![],
+            buffer: BytesMut::new(),
         };
         let (auth, salt) = match store.key(dc) {
             Some(pair) => pair,
@@ -188,7 +193,14 @@ impl Connection {
         self.socket.send(&packet).await?;
         Ok(id)
     }
-    fn process(&mut self, id: i64, seq: i32, body: &[u8], wanted: i64, depth: u8) -> Result<Event> {
+    fn process(
+        &mut self,
+        id: i64,
+        seq: i32,
+        body: &[u8],
+        events: &mut Vec<Event>,
+        depth: u8,
+    ) -> Result<()> {
         ensure!(depth < 3 && id & 1 == 1, "invalid server message");
         let delta = (id >> 32) - now().as_secs() as i64 - self.socket.offset;
         let body = unpack(body)?;
@@ -202,7 +214,7 @@ impl Connection {
             self.ack.push(id)
         }
         if self.recent.contains(&id) {
-            return Ok(Event::Other);
+            return Ok(());
         }
         self.recent.push_back(id);
         if self.recent.len() > 2048 {
@@ -212,42 +224,35 @@ impl Connection {
             0x73f1f8dc => {
                 let n = c.int()?;
                 ensure!((0..=1024).contains(&n), "invalid container");
-                let mut event = Event::Other;
                 for _ in 0..n {
                     let inner = c.long()?;
                     let seq = c.int()?;
                     let len = c.int()? as usize;
-                    let result = self.process(inner, seq, c.take(len)?, wanted, depth + 1)?;
-                    if !matches!(result, Event::Other) {
-                        event = result
-                    }
+                    self.process(inner, seq, c.take(len)?, events, depth + 1)?;
                 }
-                return Ok(event);
             }
             0xf35c6d01 => {
-                if c.long()? == wanted {
-                    let data = unpack(c.rest())?;
-                    let mut r = Cursor::from_slice(&data);
-                    if r.int()? as u32 == 0x2144ca19 {
-                        let code = r.int()?;
-                        let text = r.string()?;
-                        return Ok(Event::Reply(Err(anyhow::anyhow!("{code} {text}"))));
-                    }
-                    return Ok(Event::Reply(Ok(data)));
+                let request = c.long()?;
+                let data = unpack(c.rest())?;
+                let mut r = Cursor::from_slice(&data);
+                if r.int()? as u32 == 0x2144ca19 {
+                    let code = r.int()?;
+                    let text = r.string()?;
+                    events.push(Event::Reply(request, Err(anyhow::anyhow!("{code} {text}"))));
+                } else {
+                    events.push(Event::Reply(request, Ok(data.into_owned())));
                 }
             }
             0xedab447b | 0xa7eff811 => {
                 let bad = c.long()?;
                 c.int()?;
                 let code = c.int()?;
-                if bad == wanted {
-                    match code {
-                        48 if tag == 0xedab447b => self.salt = c.long()?,
-                        16 | 17 => self.socket.synchronize(id >> 32),
-                        _ => bail!("Telegram rejected message: {code}"),
-                    }
-                    return Ok(Event::Retry);
+                match code {
+                    48 if tag == 0xedab447b => self.salt = c.long()?,
+                    16 | 17 => self.socket.synchronize(id >> 32),
+                    _ => bail!("Telegram rejected message: {code}"),
                 }
+                events.push(Event::Retry(bad));
             }
             0x9ec20908 => {
                 c.take(16)?;
@@ -260,9 +265,9 @@ impl Connection {
             }
             _ => {}
         }
-        Ok(Event::Other)
+        Ok(())
     }
-    async fn incoming(&mut self, packet: &[u8], wanted: i64) -> Result<Event> {
+    async fn incoming(&mut self, packet: &[u8]) -> Result<Vec<Event>> {
         let msg = warpcrypto::unpack_message(
             packet,
             self.auth.as_bytes(),
@@ -270,7 +275,8 @@ impl Connection {
             &self.session.to_le_bytes(),
             true,
         )?;
-        let event = self.process(msg.msg_id, msg.seq_no, &msg.body, wanted, 0)?;
+        let mut events = Vec::new();
+        self.process(msg.msg_id, msg.seq_no, &msg.body, &mut events, 0)?;
         if !self.ack.is_empty() {
             let mut ack = 0x62d6b459u32.to_le_bytes().to_vec();
             ack.extend(0x1cb5c415u32.to_le_bytes());
@@ -280,27 +286,130 @@ impl Connection {
             }
             self.send(&ack, false).await?;
         }
-        Ok(event)
+        Ok(events)
     }
     // Keep RPC failures distinct from socket failures. Never replay an ambiguous send.
     async fn request(&mut self, body: &[u8]) -> Result<Result<Vec<u8>>> {
-        for _ in 0..3 {
+        'retry: for _ in 0..3 {
             let id = self.send(body, true).await?;
             loop {
                 let packet = self.socket.receive().await?;
-                match self.incoming(&packet, id).await? {
-                    Event::Reply(reply) => return Ok(reply),
-                    Event::Retry => break,
-                    Event::Other => (),
+                for event in self.incoming(&packet).await? {
+                    match event {
+                        Event::Reply(key, reply) if key == id => return Ok(reply),
+                        Event::Retry(key) if key == id => continue 'retry,
+                        _ => (),
+                    }
                 }
             }
         }
         bail!("repeated server corrections")
     }
+
+    // One socket owner assigns sequence numbers. Replies may arrive in any
+    // order, including several RPC results inside a single MTProto container.
+    async fn serve(
+        &mut self,
+        rx: &mut mpsc::Receiver<Request>,
+        pending: &mut HashMap<i64, Pending>,
+    ) -> Result<()> {
+        loop {
+            let now = Instant::now();
+            // A cancelled or timed-out caller must not reset other active RPCs.
+            pending.retain(|_, call| !call.reply.is_closed());
+            let mut timed_out = false;
+            for (_, call) in pending.extract_if(|_, p| p.deadline <= now) {
+                timed_out = true;
+                let _ = call
+                    .reply
+                    .send(Err(anyhow::anyhow!("Telegram RPC timeout")));
+            }
+            ensure!(
+                !timed_out || !pending.is_empty(),
+                "Telegram connection timed out"
+            );
+            let deadline = pending.values().map(|p| p.deadline).min();
+            let wake = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+            tokio::select! {
+                item=rx.recv(),if pending.len()<32=>{
+                    let Some(request)=item else{return Ok(())};
+                    self.submit(Pending::new(request),pending).await?;
+                }
+                packet=self.socket.receive()=>{
+                    let events=timeout(Duration::from_secs(15),self.incoming(&packet?)).await??;
+                    for event in events{
+                        match event{
+                            Event::Reply(id,reply)=>{
+                                if let Some(call)=pending.remove(&id){let _=call.reply.send(reply);}
+                            }
+                            Event::Retry(id)=>{
+                                if let Some(mut call)=pending.remove(&id){
+                                    call.retries+=1;
+                                    self.submit(call,pending).await?;
+                                }
+                            }
+                        }
+                    }
+                }
+                _=sleep_until(wake)=>{
+                    if deadline.is_some(){continue}
+                    let mut ping=0xf3427b8cu32.to_le_bytes().to_vec();
+                    ping.extend(random_id().to_le_bytes());ping.extend(75i32.to_le_bytes());
+                    timeout(Duration::from_secs(15),self.send(&ping,false)).await??;
+                }
+            }
+        }
+    }
+    async fn submit(&mut self, call: Pending, pending: &mut HashMap<i64, Pending>) -> Result<()> {
+        if call.reply.is_closed() {
+            return Ok(());
+        }
+        if call.retries >= 3 {
+            let _ = call
+                .reply
+                .send(Err(anyhow::anyhow!("repeated server corrections")));
+            return Ok(());
+        }
+        match timeout_at(call.deadline, self.send(&call.body, true))
+            .await
+            .context("Telegram write timeout")
+            .and_then(|r| r)
+        {
+            Ok(id) => {
+                pending.insert(id, call);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = call.reply.send(Err(anyhow::anyhow!("{err}")));
+                Err(err)
+            }
+        }
+    }
 }
 type Request = (Vec<u8>, oneshot::Sender<Result<Vec<u8>>>);
+struct Pending {
+    body: Vec<u8>,
+    reply: oneshot::Sender<Result<Vec<u8>>>,
+    deadline: Instant,
+    retries: u8,
+}
+impl Pending {
+    fn new((body, reply): Request) -> Self {
+        Self {
+            body,
+            reply,
+            deadline: Instant::now() + Duration::from_secs(60),
+            retries: 0,
+        }
+    }
+}
 pub struct Link(mpsc::Sender<Request>);
 impl Link {
+    #[cfg(test)]
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
+        let (tx, rx) = mpsc::channel(32);
+        (Self(tx), rx)
+    }
     #[cfg(test)]
     pub(crate) fn fixture(mut handler: impl FnMut(V) -> Result<V> + Send + 'static) -> Self {
         let (tx, mut rx) = mpsc::channel::<Request>(16);
@@ -324,49 +433,39 @@ impl Link {
         let (tx, mut rx) = mpsc::channel::<Request>(32);
         tokio::spawn(async move {
             let run = async {
-                let mut connection = None;
-                loop {
-                    let request = if let Some(conn) = &mut connection {
-                        let conn: &mut Connection = conn;
-                        tokio::select! {
-                            req=rx.recv()=>req,
-                            packet=conn.socket.receive()=>{
-                                let result=async{conn.incoming(&packet?,0).await}.await;
-                                if let Err(e)=result{connection=None;let _=updates.try_send(Err(e));}
-                                continue
-                            }
-                            _=tokio::time::sleep(Duration::from_secs(30))=>{
-                                let mut ping=0xf3427b8cu32.to_le_bytes().to_vec();
-                                ping.extend(random_id().to_le_bytes());ping.extend(75i32.to_le_bytes());
-                                if let Err(e)=conn.send(&ping,false).await{connection=None;let _=updates.try_send(Err(e));}
-                                continue
-                            }
-                        }
-                    } else {
-                        rx.recv().await
-                    };
-                    let Some((body, reply)) = request else { return };
+                while let Some((body, reply)) = rx.recv().await {
                     if reply.is_closed() {
                         continue;
                     }
-                    let result = timeout(Duration::from_secs(60), async {
-                        if connection.is_none() {
-                            connection =
-                                Some(Connection::connect(dc, api, &store, updates.clone()).await?)
-                        }
-                        connection.as_mut().unwrap().request(&body).await
-                    })
+                    let mut conn = match timeout(
+                        Duration::from_secs(60),
+                        Connection::connect(dc, api, &store, updates.clone()),
+                    )
                     .await
-                    .context("Telegram RPC timeout")
-                    .and_then(|r| r);
-                    if result.is_err()
-                        && connection.take().is_some()
-                        && store.data.lock().unwrap().home == dc
+                    .context("Telegram connect timeout")
+                    .and_then(|r| r)
                     {
-                        let _ = updates
-                            .try_send(Err(anyhow::anyhow!("Telegram connection interrupted")));
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                    };
+                    let mut pending = HashMap::new();
+                    let result = async {
+                        conn.submit(Pending::new((body, reply)), &mut pending)
+                            .await?;
+                        conn.serve(&mut rx, &mut pending).await
                     }
-                    let _ = reply.send(result.and_then(|v| v));
+                    .await;
+                    if let Err(error) = result {
+                        for (_, call) in pending {
+                            let _ = call.reply.send(Err(anyhow::anyhow!("{error}")));
+                        }
+                        if store.data.lock().unwrap().home == dc {
+                            let _ = updates.try_send(Err(error));
+                        }
+                    }
                 }
             };
             tokio::select! {_=stop.wait_for(|v|*v)=>{},_=run=>{}}
@@ -374,12 +473,15 @@ impl Link {
         Self(tx)
     }
     pub async fn invoke(&self, body: Vec<u8>) -> Result<Vec<u8>> {
+        self.enqueue(body).await?.await.context("client closed")?
+    }
+    pub async fn enqueue(&self, body: Vec<u8>) -> Result<oneshot::Receiver<Result<Vec<u8>>>> {
         let (tx, rx) = oneshot::channel();
         self.0
             .send((body, tx))
             .await
             .map_err(|_| anyhow::anyhow!("client closed"))?;
-        rx.await.context("client closed")?
+        Ok(rx)
     }
 }
 
@@ -388,18 +490,19 @@ mod tests {
     use super::*;
     use crate::crypto::sha256;
     use tokio::net::TcpListener;
-    #[tokio::test]
-    async fn warpcrypto_interoperates_with_server_frames() -> Result<()> {
+    async fn pair() -> Result<(Connection, TcpStream, mpsc::Receiver<Result<V>>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let stream = TcpStream::connect(listener.local_addr()?).await?;
-        let (mut server, _) = listener.accept().await?;
-        let (tx, mut rx) = mpsc::channel(4);
-        let mut conn = Connection {
+        let (server, _) = listener.accept().await?;
+        server.set_nodelay(true)?;
+        stream.set_nodelay(true)?;
+        let (tx, rx) = mpsc::channel(4);
+        let conn = Connection {
             socket: Socket {
                 stream,
                 last: 0,
                 offset: 0,
-                buffer: vec![],
+                buffer: BytesMut::new(),
             },
             auth: AuthKey::from_bytes([42; 256]),
             salt: 17,
@@ -409,6 +512,151 @@ mod tests {
             ack: vec![],
             updates: tx,
         };
+        Ok((conn, server, rx))
+    }
+    fn server_packet(id: i64, body: &[u8]) -> Result<Vec<u8>> {
+        let auth = AuthKey::from_bytes([42; 256]);
+        let key = auth.as_bytes();
+        let mut plain = 17i64.to_le_bytes().to_vec();
+        plain.extend(19i64.to_le_bytes());
+        plain.extend(id.to_le_bytes());
+        plain.extend(2i32.to_le_bytes());
+        plain.extend((body.len() as i32).to_le_bytes());
+        plain.extend(body);
+        // The server-to-client direction uses x=8 (MTProto 2.0).
+        plain.resize((plain.len() + 12).next_multiple_of(16), 3);
+        let msg_key: [u8; 16] = sha256(&[&key[96..128], &plain])[8..24].try_into()?;
+        let (aes, iv) = warpcrypto::kdf(key, &msg_key, false);
+        warpcrypto::ige256_encrypt(&mut plain, &aes, &iv)?;
+        let packet = [&auth.key_id()[..], &msg_key, &plain].concat();
+        Ok([&(packet.len() as u32).to_le_bytes()[..], &packet].concat())
+    }
+    async fn read_request(server: &mut TcpStream) -> Result<warpcrypto::Message> {
+        let mut buf = vec![0; server.read_u32_le().await? as usize];
+        server.read_exact(&mut buf).await?;
+        let key = AuthKey::from_bytes([42; 256]);
+        Ok(warpcrypto::unpack_message(
+            &buf,
+            key.as_bytes(),
+            &key.key_id(),
+            &19i64.to_le_bytes(),
+            false,
+        )?)
+    }
+    fn rpc(id: i64, body: &[u8]) -> Vec<u8> {
+        [&0xf35c6d01u32.to_le_bytes()[..], &id.to_le_bytes(), body].concat()
+    }
+    #[tokio::test]
+    async fn routes_reversed_container_and_cancelled_reply() -> Result<()> {
+        let (mut conn, mut server, _rx) = pair().await?;
+        let (tx, mut rx) = mpsc::channel(8);
+        let link = Link(tx);
+        let worker = tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new()).await });
+        timeout(Duration::from_secs(5), async {
+            let mut replies = vec![];
+            for i in 0..4i32 {
+                replies.push(link.enqueue(i.to_le_bytes().to_vec()).await?)
+            }
+            let mut requests = vec![];
+            for _ in 0..4 {
+                requests.push(read_request(&mut server).await?)
+            }
+            drop(replies.remove(1));
+            let id = ((now().as_secs() as i64) << 32) + 1;
+            let mut container = 0x73f1f8dcu32.to_le_bytes().to_vec();
+            container.extend(4i32.to_le_bytes());
+            for (index, msg) in requests.iter().rev().enumerate() {
+                let body = rpc(msg.msg_id, &msg.body);
+                container.extend((id + 4 * index as i64).to_le_bytes());
+                container.extend(1i32.to_le_bytes());
+                container.extend((body.len() as i32).to_le_bytes());
+                container.extend(body);
+            }
+            let packet = server_packet(id + 16, &container)?;
+            server.write_all(&packet[..2]).await?;
+            tokio::task::yield_now().await;
+            server.write_all(&packet[2..]).await?;
+            for (reply, value) in replies.into_iter().zip([0i32, 2, 3]) {
+                assert_eq!(reply.await??, value.to_le_bytes());
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        drop(link);
+        worker.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "manual loopback benchmark with simulated latency"]
+    async fn bench_pipeline() -> Result<()> {
+        for width in [1, 8] {
+            let (mut conn, mut server, _rx) = pair().await?;
+            let (tx, mut rx) = mpsc::channel(32);
+            let link = Link(tx);
+            let worker =
+                tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new()).await });
+            let mock = tokio::spawn(async move {
+                let (mut read, mut write) = server.split();
+                let (tx, mut rx) = mpsc::channel::<(Instant, i64)>(64);
+                let read_loop = async {
+                    let key = AuthKey::from_bytes([42; 256]);
+                    for _ in 0..64 {
+                        let mut buf = vec![0; read.read_u32_le().await? as usize];
+                        read.read_exact(&mut buf).await?;
+                        let msg = warpcrypto::unpack_message(
+                            &buf,
+                            key.as_bytes(),
+                            &key.key_id(),
+                            &19i64.to_le_bytes(),
+                            false,
+                        )?;
+                        tx.send((Instant::now() + Duration::from_millis(30), msg.msg_id))
+                            .await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                let write_loop = async {
+                    let id = ((now().as_secs() as i64) << 32) + 1;
+                    for i in 0..64 {
+                        let (when, key) = rx.recv().await.unwrap();
+                        sleep_until(when).await;
+                        write
+                            .write_all(&server_packet(
+                                id + 4 * i,
+                                &rpc(key, &0x997275b5u32.to_le_bytes()),
+                            )?)
+                            .await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(read_loop, write_loop)?;
+                Ok::<_, anyhow::Error>(server)
+            });
+            let start = Instant::now();
+            let mut queue = VecDeque::new();
+            for _ in 0..64 {
+                queue.push_back(link.enqueue(vec![1; 512 * 1024]).await?);
+                if queue.len() == width {
+                    queue.pop_front().unwrap().await??;
+                }
+            }
+            for r in queue {
+                r.await??;
+            }
+            println!(
+                "window {width}: {:.2} MiB/s",
+                32.0 / start.elapsed().as_secs_f64()
+            );
+            let _socket = mock.await??;
+            drop(link);
+            worker.await??;
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn warpcrypto_interoperates_with_server_frames() -> Result<()> {
+        let (mut conn, mut server, mut rx) = pair().await?;
         let request = encode(&json!({"_":"updates.getState"}))?;
         let req_id = conn.send(&request, true).await?;
         let mut packet = vec![0; server.read_u32_le().await? as usize];
@@ -439,27 +687,16 @@ mod tests {
             container.extend((body.len() as i32).to_le_bytes());
             container.extend(body);
         }
-        let mut plain = 17i64.to_le_bytes().to_vec();
-        plain.extend(19i64.to_le_bytes());
-        plain.extend((id + 9).to_le_bytes());
-        plain.extend(2i32.to_le_bytes());
-        plain.extend((container.len() as i32).to_le_bytes());
-        plain.extend(container);
-        // The server-to-client direction uses x=8 (MTProto 2.0).
-        plain.resize((plain.len() + 12).next_multiple_of(16), 3);
-        let msg_key: [u8; 16] = sha256(&[&key[96..128], &plain])[8..24].try_into()?;
-        let (aes, iv) = warpcrypto::kdf(key, &msg_key, false);
-        warpcrypto::ige256_encrypt(&mut plain, &aes, &iv)?;
-        let packet = [&conn.auth.key_id()[..], &msg_key, &plain].concat();
-        server.write_u32_le(packet.len() as u32).await?;
+        let packet = server_packet(id + 9, &container)?;
         server.write_all(&packet).await?;
         let data = conn.socket.receive().await?;
-        let Event::Reply(reply) = conn.incoming(&data, req_id).await? else {
+        let Some(Event::Reply(reply_id, reply)) = conn.incoming(&data).await?.pop() else {
             bail!("missing RPC reply")
         };
+        assert_eq!(reply_id, req_id);
         assert_eq!(reply?, response);
         assert_eq!(rx.try_recv()??, update);
-        assert!(matches!(conn.incoming(&data, req_id).await?, Event::Other));
+        assert!(conn.incoming(&data).await?.is_empty());
         assert!(rx.try_recv().is_err());
         Ok(())
     }
