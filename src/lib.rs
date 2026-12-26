@@ -1,6 +1,7 @@
 //! DzGram's asynchronous Telegram client.
 mod auth;
 mod client;
+mod crypto;
 pub mod file_id;
 mod media;
 mod messages;

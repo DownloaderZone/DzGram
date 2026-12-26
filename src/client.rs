@@ -395,14 +395,14 @@ impl Client {
         }
     }
     pub async fn check_password(&self, password: &str) -> Result<()> {
-        use tg_crypto::srp;
+        use crate::crypto::srp;
         let mut state = self.0.login.lock().await;
         ensure!(
             matches!(*state, Login::Password),
             "no pending password challenge"
         );
         let v = self.invoke(&json!({"_":"account.getPassword"})).await?;
-        let password = password.as_bytes().to_vec();
+        let password = zeroize::Zeroizing::new(password.as_bytes().to_vec());
         let id = num(&v["srp_id"])?;
         let answer = tokio::task::spawn_blocking(move || -> Result<_> {
             let algo = &v["current_algo"];
@@ -413,11 +413,11 @@ impl Client {
             let params = srp::Params {
                 salt1: &bytes(&algo["salt1"])?,
                 salt2: &bytes(&algo["salt2"])?,
-                g: num(&algo["g"])? as i32,
+                g: i32::try_from(num(&algo["g"])?)?,
                 p: &bytes(&algo["p"])?,
                 g_b: &bytes(&v["srp_B"])?,
             };
-            Ok(srp::answer(&params, &password)?)
+            srp::answer(&params, &password)
         })
         .await??;
         self.authorized(&self.invoke(&json!({"_":"auth.checkPassword","password":{"_":"inputCheckPasswordSRP","srp_id":id,"A":binary(&answer.g_a),"M1":binary(&answer.m1)}})).await?)?;

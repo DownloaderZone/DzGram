@@ -3,8 +3,9 @@
 DzGram implements Telegram MTProto and the layer 240 schema in Rust on Tokio.
 Python imports the same client through PyO3. The wheel has no Python runtime
 dependencies. [WarpCrypto](https://docs.rs/warpcrypto/) handles AES-IGE and
-MTProto 2.0 packet packing and verification. [tg-crypto](https://docs.rs/tg-crypto/)
-provides key exchange primitives, randomness and Telegram's SRP password proof.
+MTProto 2.0 packet packing and verification. DzGram implements Telegram's key
+exchange and two-step verification with RustCrypto primitives and OS randomness.
+The handshake accepts the pinned Telegram production key and DH group.
 This implementation is experimental. Test with a separate account before deployment.
 
 ## Rust
@@ -89,8 +90,8 @@ the file again. A unique ID alone cannot be used to send media.
   `.dzsession` file containing **unencrypted authorization keys**. Keep it in
   a private directory. Only one client may open the file at a time. `close()`
   saves peer and update state and releases the lock. It does not log out.
-- Use a fresh path. The file format is incompatible with previous `.dzsession`
-  files, Pyrogram SQLite sessions and session strings.
+- Sessions created by `3.0.0a2` remain compatible. Use a fresh path for older
+  `.dzsession` files, Pyrogram SQLite sessions and session strings.
 - `dzgram.LAYER` matches the [Telegram schema](src/api.tl).
   `invoke_raw` takes a serialized TL function and returns raw response bytes.
 - The client uses direct IPv4 TCP connections to production datacenters.

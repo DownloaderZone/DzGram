@@ -1,8 +1,8 @@
-//! Telegram key negotiation using WarpCrypto IGE and tg-crypto's key exchange primitives.
+//! Telegram key negotiation using WarpCrypto and RustCrypto.
+use crate::crypto::{self, AuthKey, constant_time_eq, random_array, sha1};
 use crate::{Result, tl::*, wire::Socket};
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
-use tg_crypto::{AuthKey, constant_time_eq, dh, random_array, rsa, sha1};
 
 fn check(v: &Value, expected: &str, nonce: &str, server: &str) -> Result<()> {
     ensure!(
@@ -22,11 +22,10 @@ pub async fn negotiate(socket: &mut Socket, dc: i32) -> Result<(AuthKey, i64)> {
     ensure!(
         fingerprints
             .iter()
-            .any(|f| *f == rsa::PRODUCTION_FINGERPRINT),
+            .any(|f| *f == crypto::PRODUCTION_FINGERPRINT),
         "unknown Telegram key"
     );
-    let (public, fp) =
-        rsa::find_key(&[rsa::PRODUCTION_FINGERPRINT]).context("missing Telegram public key")?;
+    let fp = crypto::PRODUCTION_FINGERPRINT;
     let pq = u64::from_be_bytes(
         bytes(&offer["pq"])?
             .try_into()
@@ -36,8 +35,13 @@ pub async fn negotiate(socket: &mut Socket, dc: i32) -> Result<(AuthKey, i64)> {
         pq > 3 && pq < i64::MAX as u64 && pq % 2 == 1,
         "invalid Telegram challenge"
     );
-    let (p, q) = tokio::task::spawn_blocking(move || tg_crypto::factorize::factorize(pq)).await?;
-    let (p, q) = (p.min(q), p.max(q));
+    let parts = tokio::task::spawn_blocking(move || num_prime::nt_funcs::factorize64(pq)).await?;
+    ensure!(
+        parts.len() == 2 && parts.values().all(|&count| count == 1),
+        "invalid Telegram challenge"
+    );
+    let p = *parts.first_key_value().unwrap().0;
+    let q = *parts.last_key_value().unwrap().0;
     let p = binary(&u32::try_from(p)?.to_be_bytes());
     let q = binary(&u32::try_from(q)?.to_be_bytes());
     let new = random_array::<32>();
@@ -47,7 +51,7 @@ pub async fn negotiate(socket: &mut Socket, dc: i32) -> Result<(AuthKey, i64)> {
     let params = socket
         .plain(
             json!({"_":"req_DH_params","nonce":nonce,"server_nonce":server,"p":p,"q":q,
-        "public_key_fingerprint":fp,"encrypted_data":binary(&public.encrypt(&inner))}),
+        "public_key_fingerprint":fp,"encrypted_data":binary(&crypto::rsa_pad(&inner)?)}),
         )
         .await?;
     check(&params, "server_DH_params_ok", &nonce, server)?;
@@ -79,14 +83,10 @@ pub async fn negotiate(socket: &mut Socket, dc: i32) -> Result<(AuthKey, i64)> {
         prime.len() == 256 && ga.len() <= 256,
         "invalid DH parameters"
     );
-    let exchange = tokio::task::spawn_blocking(move || -> Result<_> {
-        dh::check_params(g, &prime)?;
-        Ok(dh::exchange(g, &prime, &ga, &random_array())?)
-    })
-    .await??;
-    let auth = AuthKey::from_bytes(exchange.key);
+    let (auth, gb) =
+        tokio::task::spawn_blocking(move || crypto::exchange(g, &prime, &ga)).await??;
     let body = encode(
-        &json!({"_":"client_DH_inner_data","nonce":nonce,"server_nonce":server,"retry_id":0,"g_b":binary(&exchange.g_b)}),
+        &json!({"_":"client_DH_inner_data","nonce":nonce,"server_nonce":server,"retry_id":0,"g_b":binary(&gb)}),
     )?;
     let mut data = [&sha1(&[&body])[..], &body].concat();
     data.extend(&random_array::<16>()[..(16 - data.len() % 16) % 16]);

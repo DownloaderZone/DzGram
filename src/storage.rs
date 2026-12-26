@@ -1,9 +1,9 @@
+use crate::crypto::AuthKey;
 use crate::{Result, tl};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, fs::File, io::ErrorKind, path::PathBuf, sync::Mutex};
-use tg_crypto::AuthKey;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
@@ -77,7 +77,7 @@ impl Store {
             .lock()
             .unwrap()
             .keys
-            .insert(dc, (tl::binary(&key.to_bytes()), salt));
+            .insert(dc, (tl::binary(key.as_bytes()), salt));
         self.save(false)
     }
     pub fn save(&self, release: bool) -> Result<()> {

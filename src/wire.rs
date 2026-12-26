@@ -1,4 +1,5 @@
 //! Intermediate transport, encrypted envelopes and RPC correlation.
+use crate::crypto::{AuthKey, random_array};
 use crate::{Result, auth, storage::Store, tl::*};
 use anyhow::{Context, bail, ensure};
 use serde_json::{Value as V, json};
@@ -8,7 +9,6 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tg_crypto::{AuthKey, random_array};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -177,7 +177,7 @@ impl Connection {
             self.sequence += 1
         }
         let packet = warpcrypto::pack_message(
-            &self.auth.to_bytes(),
+            self.auth.as_bytes(),
             &self.auth.key_id(),
             &self.session.to_le_bytes(),
             self.salt,
@@ -265,7 +265,7 @@ impl Connection {
     async fn incoming(&mut self, packet: &[u8], wanted: i64) -> Result<Event> {
         let msg = warpcrypto::unpack_message(
             packet,
-            &self.auth.to_bytes(),
+            self.auth.as_bytes(),
             &self.auth.key_id(),
             &self.session.to_le_bytes(),
             true,
@@ -386,7 +386,7 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tg_crypto::message::{Side, decrypt_from, encrypt_with};
+    use crate::crypto::sha256;
     use tokio::net::TcpListener;
     #[tokio::test]
     async fn warpcrypto_interoperates_with_server_frames() -> Result<()> {
@@ -413,13 +413,16 @@ mod tests {
         let req_id = conn.send(&request, true).await?;
         let mut packet = vec![0; server.read_u32_le().await? as usize];
         server.read_exact(&mut packet).await?;
-        let plain = decrypt_from(&packet, &conn.auth, Side::Client)?;
-        let mut c = Cursor::from_slice(&plain);
-        assert_eq!(
-            (c.long()?, c.long()?, c.long()?, c.int()?, c.int()?),
-            (17, 19, req_id, 1, 4)
-        );
-        assert_eq!(c.take(4)?, [0x2a, 0x88, 0xd4, 0xed]);
+        let key = conn.auth.as_bytes();
+        let msg = warpcrypto::unpack_message(
+            &packet,
+            key,
+            &conn.auth.key_id(),
+            &19i64.to_le_bytes(),
+            false,
+        )?;
+        assert_eq!((msg.msg_id, msg.seq_no), (req_id, 1));
+        assert_eq!(msg.body, [0x2a, 0x88, 0xd4, 0xed]);
         let update = json!({"_":"updateShort","date":100,"update":{"_":"updateConfig"}});
         let response = encode(
             &json!({"_":"updates.state","pts":7,"qts":0,"date":100,"seq":9,"unread_count":2}),
@@ -442,7 +445,12 @@ mod tests {
         plain.extend(2i32.to_le_bytes());
         plain.extend((container.len() as i32).to_le_bytes());
         plain.extend(container);
-        let packet = encrypt_with(&plain, &conn.auth, Side::Server, &[3; 32]);
+        // The server-to-client direction uses x=8 (MTProto 2.0).
+        plain.resize((plain.len() + 12).next_multiple_of(16), 3);
+        let msg_key: [u8; 16] = sha256(&[&key[96..128], &plain])[8..24].try_into()?;
+        let (aes, iv) = warpcrypto::kdf(key, &msg_key, false);
+        warpcrypto::ige256_encrypt(&mut plain, &aes, &iv)?;
+        let packet = [&conn.auth.key_id()[..], &msg_key, &plain].concat();
         server.write_u32_le(packet.len() as u32).await?;
         server.write_all(&packet).await?;
         let data = conn.socket.receive().await?;
