@@ -41,7 +41,7 @@ class Connect:
 
         await self.load_session()
 
-        self.session = Session(
+        self.session = getattr(self, "_session_factory", Session)(
             self, await self.storage.dc_id(),
             await self.storage.auth_key(), await self.storage.test_mode()
         )

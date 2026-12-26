@@ -141,7 +141,7 @@ async def _create_upload_session(client: "pyrogram.Client", dc_id: int):
     else:
         auth_key = await client.storage.auth_key()
     option = await client.get_dc_option(dc_id, is_media=True, ipv6=client.ipv6)
-    session = Session(
+    session = getattr(client, "_session_factory", Session)(
         client,
         dc_id,
         auth_key,

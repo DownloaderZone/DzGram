@@ -1531,7 +1531,7 @@ class Client(Methods):
                     auth_key = await self.storage.auth_key()
 
             option = await self.get_dc_option(dc_id, is_media=is_media, is_cdn=is_cdn, ipv6=self.ipv6)
-            session = Session(
+            session = getattr(self, "_session_factory", Session)(
                 self, dc_id, auth_key, await self.storage.test_mode(),
                 is_media=is_media, is_cdn=is_cdn,
                 server_address=option.ip_address, port=option.port,
@@ -1571,7 +1571,7 @@ class Client(Methods):
 
     async def _make_media_session(self, dc_id: int, auth_key: bytes) -> "Session":
         option = await self.get_dc_option(dc_id, is_media=True, ipv6=self.ipv6)
-        session = Session(
+        session = getattr(self, "_session_factory", Session)(
             self, dc_id, auth_key, await self.storage.test_mode(), is_media=True,
             server_address=option.ip_address, port=option.port,
         )

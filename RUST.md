@@ -1,8 +1,8 @@
 # DzGram for Rust and Python
 
 The `dzgram` crate runs on Tokio and uses [Grammers](https://docs.rs/grammers-client/0.12.0/)
-for Telegram MTProto. The `dzgram_rs` extension exposes that client through
-PyO3. Neither requires the Python `pyrogram` or `dzgram` packages.
+for Telegram MTProto. The Rust crate runs without Python. The Python package
+includes a PyO3 extension, the existing high-level API and generated types.
 
 ## Rust
 
@@ -27,14 +27,44 @@ With Rust installed, run these commands at the repository root in a virtual
 environment (CPython 3.9+):
 
 ```sh
-python -m pip install ./bindings
+python -m pip install .
 python -m unittest discover -s bindings/tests
 ```
+
+### Existing applications
+
+The named constructor keeps the original methods, filters, decorators, plugins,
+sync wrappers, transfer pools, and SQLite session format:
+
+```python
+import os
+from dzgram import Client, filters
+
+app = Client("my_bot", api_id=int(os.environ["TG_ID"]),
+             api_hash=os.environ["TG_HASH"], bot_token=os.environ["TG_TOKEN"])
+
+@app.on_message(filters.command("ping"))
+async def ping(client, message):
+    await message.reply("pong")
+
+app.run()
+```
+
+Named clients use Rust for production RPC and media connections. Python manages
+initial authorization, SQLite storage, dispatch and transfer scheduling. Proxy,
+test-network, CDN, custom connection parameters and nonstandard datacenter
+sessions use the original Python transport. The `pyrogram` import remains
+available for applications using the original client.
+
+### Standalone native API
+
+`Client.open` returns a `NativeClient`. This path runs login, storage, networking,
+transfers and update processing in Rust. Use `next_message()` for incoming messages.
 
 ```python
 import asyncio
 import os
-from dzgram_rs import Client
+from dzgram import Client
 
 async def main():
     app = await Client.open(int(os.environ["TG_ID"]), os.environ["TG_HASH"],
@@ -62,7 +92,7 @@ if not await app.is_authorized():
         await app.check_password(getpass("Two-step verification password: "))
 ```
 
-See the [Python signatures](bindings/dzgram_rs.pyi) for the full binding API.
+See the [Python signatures](dzgram/_native.pyi) for the native binding API.
 Chats accept usernames, `"me"`, `"self"`, or signed Bot API dialog IDs. If
 Telegram needs an access hash for a numeric ID, load dialogs or resolve a
 username first. Text defaults to plain text; `send_message` also accepts
@@ -83,10 +113,8 @@ the file again. A unique ID alone cannot be used to send media.
   saves peer and update state and releases the lock. It does not log out.
 - Use a fresh path. The file format is incompatible with Pyrogram SQLite
   sessions and session strings.
-- Grammers 0.12 uses Telegram layer 233. `dzgram_rs.LAYER` reports the
-  compiled layer. `invoke_raw` takes a complete serialized TL function and
-  returns raw response bytes; use matching layer definitions.
-- The original Python client includes newer layer 240 features, decorators,
-  filters, plugins, and custom transfer scheduling that have no direct
-  equivalent in this port. Existing Python applications still use the
-  original package when installed from the repository root.
+- `dzgram.LAYER` and `dzgram.raw.all.layer` both come from the project's
+  [layer 240 schema](compiler/api/source/main_api.tl). `invoke_raw` takes
+  a serialized TL function and returns raw response bytes. For example,
+  `await app.invoke_raw(raw.functions.updates.GetState().write())` uses
+  `from dzgram import raw`. Named clients use `await app.invoke(query)`.

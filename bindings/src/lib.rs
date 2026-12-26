@@ -1,3 +1,4 @@
+mod transport;
 use dzgram::{InputMessage, Result};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -8,7 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 
 type Awaitable<'py> = PyResult<Bound<'py, PyAny>>;
 
-#[pyclass(frozen, module = "dzgram_rs")]
+#[pyclass(frozen, module = "dzgram")]
 struct FileId(dzgram::file_id::FileId);
 
 #[pymethods]
@@ -56,7 +57,7 @@ impl FileId {
     }
 }
 
-#[pyclass(frozen, module = "dzgram_rs")]
+#[pyclass(frozen, module = "dzgram")]
 struct FileUniqueId(dzgram::file_id::FileUniqueId);
 
 #[pymethods]
@@ -138,7 +139,7 @@ impl Chat {
     }
 }
 
-#[pyclass(frozen, module = "dzgram_rs", get_all)]
+#[pyclass(frozen, module = "dzgram", get_all)]
 struct User {
     id: i64,
     username: Option<String>,
@@ -159,7 +160,7 @@ impl From<dzgram::User> for User {
     }
 }
 
-#[pyclass(frozen, module = "dzgram_rs", get_all)]
+#[pyclass(frozen, module = "dzgram", get_all)]
 struct Dialog {
     id: i64,
     name: Option<String>,
@@ -176,7 +177,7 @@ impl From<&dzgram::Peer> for Dialog {
     }
 }
 
-#[pyclass(frozen, module = "dzgram_rs")]
+#[pyclass(frozen, module = "dzgram")]
 struct Message(dzgram::Message);
 
 #[pymethods]
@@ -240,7 +241,7 @@ impl Message {
     }
 }
 
-#[pyclass(frozen, module = "dzgram_rs")]
+#[pyclass(frozen, module = "dzgram", name = "NativeClient")]
 struct Client(Arc<dzgram::Client>);
 
 #[pymethods]
@@ -436,7 +437,8 @@ impl Client {
 }
 
 #[pymodule]
-fn dzgram_rs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<transport::Transport>()?;
     module.add("LAYER", dzgram::telegram::tl::LAYER)?;
     module.add_class::<FileId>()?;
     module.add_class::<FileUniqueId>()?;

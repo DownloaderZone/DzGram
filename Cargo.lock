@@ -320,12 +320,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "dzgram-rs"
+name = "dzgram-python"
 version = "0.1.0"
 dependencies = [
  "dzgram",
  "pyo3",
  "pyo3-async-runtimes",
+ "tokio",
 ]
 
 [[package]]
@@ -443,8 +444,6 @@ dependencies = [
 [[package]]
 name = "grammers-client"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d72e6a294d409c22c860d442bc78894507c0ad066733acc27c5d23fed8ef9bb"
 dependencies = [
  "futures-util",
  "grammers-crypto",
@@ -482,8 +481,6 @@ dependencies = [
 [[package]]
 name = "grammers-mtproto"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc95dd02ac37101d8121e5098706a9c9b342e855ca7d7b8b5daa91ec7b119649"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -498,8 +495,6 @@ dependencies = [
 [[package]]
 name = "grammers-mtsender"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a6339a64b7b70ae4447ae4ae7b1b5a1e2e15649882bf26550df356e7a8bb1a4"
 dependencies = [
  "bytes",
  "grammers-mtproto",
@@ -514,8 +509,6 @@ dependencies = [
 [[package]]
 name = "grammers-session"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "221a58eaf6bfb61ecd1cb8bc58c20d2bc7ec3749b968bc90d52bcf9a8547d4e6"
 dependencies = [
  "grammers-tl-types",
  "serde",
@@ -544,8 +537,6 @@ dependencies = [
 [[package]]
 name = "grammers-tl-types"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb4da570f8dbcea3e0d0a1746240045555bacc56b4d57d3a81204ee0e84736bd"
 dependencies = [
  "grammers-tl-gen",
  "grammers-tl-parser",

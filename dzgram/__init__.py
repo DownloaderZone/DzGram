@@ -16,25 +16,36 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with DzGram.  If not, see <http://www.gnu.org/licenses/>.
 
-"""Import alias for DzGram.
-
-``dzgram`` maps 1:1 onto the ``pyrogram`` package, so both import styles work:
-
-    from pyrogram import Client  # Pyrogram-compatible
-    from dzgram import Client    # DzGram-native
-
-Submodules are aliased too (``dzgram.types``, ``dzgram.raw``, ...) and resolve
-to the *same* module objects as their ``pyrogram.*`` counterparts, so there is
-exactly one copy of every class in memory.
-"""
+"""DzGram's native client and Pyrogram-compatible Python API."""
 
 import importlib
 import importlib.util
 import sys
+from pkgutil import extend_path
 
 import pyrogram
+from pyrogram import (
+    ContinuePropagation, StopPropagation, StopTransmission, __version__,
+    compose, emoji, enums, filters, handlers, idle, raw, types,
+)
 
-_PREFIX = __name__  # "dzgram"
+# Running scripts in a checkout must also find the installed platform extension.
+__path__ = extend_path(__path__, __name__)
+try:
+    from ._native import (
+        LAYER, Dialog, FileId, FileUniqueId, Message, NativeClient, User,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "dzgram._native":
+        raise
+    raise ImportError("Build DzGram first with 'python -m pip install .'") from exc
+
+if LAYER != raw.all.layer:
+    raise ImportError("DzGram schema mismatch: rebuild with 'python -m pip install .'")
+
+from .client import Client
+
+_PREFIX = __name__
 _REAL = "pyrogram"
 
 
@@ -52,7 +63,7 @@ class _AliasLoader:
 
 
 class _AliasFinder:
-    """Meta-path finder redirecting every ``dzgram.*`` import to ``pyrogram.*``."""
+    """Share the generated raw API and Python type identities with Pyrogram."""
 
     def find_spec(self, fullname, path=None, target=None):
         if not fullname.startswith(_PREFIX + ".") or fullname in sys.modules:
@@ -69,6 +80,14 @@ class _AliasFinder:
 
 sys.meta_path.insert(0, _AliasFinder())
 
-# Rebind ``dzgram`` to the real pyrogram module: everything top-level
-# (Client, filters, types, enums, ...) is shared with ``import pyrogram``.
-sys.modules[__name__] = pyrogram
+
+def __getattr__(name):
+    return getattr(pyrogram, name)
+
+
+__all__ = [
+    "Client", "NativeClient", "LAYER", "User", "Message", "Dialog", "FileId",
+    "FileUniqueId", "ContinuePropagation", "StopPropagation", "StopTransmission",
+    "compose", "emoji", "enums", "filters", "handlers", "idle", "raw", "types",
+    "__version__",
+]

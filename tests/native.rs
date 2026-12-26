@@ -1,6 +1,27 @@
 use dzgram::{Client, Result};
 use std::sync::Arc;
 
+#[test]
+fn native_schema_covers_dzgram_layer() {
+    use dzgram::telegram::tl;
+    let schema = include_str!("../compiler/api/source/main_api.tl");
+    assert!(
+        schema
+            .lines()
+            .any(|line| line.trim() == format!("// LAYER {}", tl::LAYER))
+    );
+    for line in schema
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+    {
+        if let Some((name, rest)) = line.split_once('#') {
+            let id = u32::from_str_radix(rest.split_whitespace().next().unwrap(), 16).unwrap();
+            assert_ne!(tl::name_for_id(id), "(unknown)", "missing {name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn validates_local_inputs_before_rpc() -> Result<()> {
     assert!(Client::open(0, "hash".into(), None).await.is_err());

@@ -1,17 +1,18 @@
 [package]
-name = "dzgram-rs"
+name = "dzgram-python"
 version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 description = "Async Python bindings for the native DzGram client"
 repository = "https://github.com/DownloaderZone/DzGram"
-include = ["src/**/*.rs", "dzgram_rs.pyi", "pyproject.toml"]
+include = ["src/**/*.rs", "pyproject.toml"]
 
 [lib]
-name = "dzgram_rs"
+name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
 dzgram = { path = ".." }
 pyo3 = { version = "0.30", features = ["abi3-py39", "generate-import-lib"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
+tokio = { version = "1", features = ["sync", "rt"] }

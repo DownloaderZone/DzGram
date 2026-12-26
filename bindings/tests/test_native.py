@@ -2,11 +2,71 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
-from dzgram_rs import Client, FileId, FileUniqueId
+import dzgram
+from dzgram import Client, FileId, FileUniqueId, NativeClient, filters, raw
+from dzgram._native import Transport
+from dzgram._session import NativeSession
+from dzgram.errors import FloodWait
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    def test_public_imports(self):
+        from dzgram.client import Client as NamedClient
+        from dzgram.raw.functions.messages import SendMedia
+        self.assertIs(Client, NamedClient)
+        self.assertIs(SendMedia, raw.functions.messages.SendMedia)
+        self.assertEqual(dzgram.LAYER, 240)
+        self.assertEqual(dzgram.LAYER, raw.all.layer)
+        self.assertEqual(NativeClient.__module__, "dzgram")
+        self.assertTrue(callable(filters.command("start")))
+
+    async def test_named_transport(self):
+        app = Client("test", api_id=1, api_hash="hash", in_memory=True, no_updates=True)
+        session = app._session_factory(app, 2, bytes(256), False)
+        self.assertIsInstance(session, NativeSession)
+        self.assertNotIsInstance(app._session_factory(app, 2, bytes(256), True), NativeSession)
+        await app.storage.open()
+        self.addAsyncCleanup(app.storage.close)
+        await app.storage.api_id(1)
+        transport = AsyncMock()
+        transport.close = Mock()
+        transport.request.return_value = raw.core.Bool(True)
+        with patch("dzgram._session.Transport.open", new=AsyncMock(return_value=transport)):
+            await session.start()
+            try:
+                query = raw.functions.updates.GetState()
+                self.assertIs(await session.invoke(query), True)
+                transport.request.assert_awaited_with(query.write())
+                transport.request.return_value = raw.types.RpcError(
+                    error_code=420, error_message="FLOOD_WAIT_25"
+                ).write()
+                with self.assertRaises(FloodWait) as error:
+                    await session.invoke(query, sleep_threshold=0)
+                self.assertEqual(error.exception.value, 25)
+            finally:
+                await session.stop()
+        transport.close.assert_called_once()
+
+    async def test_named_update_dispatch(self):
+        app = Client("test", api_id=1, api_hash="hash", in_memory=True)
+        session = app._session_factory(app, 2, bytes(256), False)
+        update = raw.types.UpdateShort(update=raw.types.UpdateConfig(), date=123)
+        transport = AsyncMock()
+        transport.next_updates.side_effect = [update.write(), None]
+        session._transport = transport
+        await session._receive(transport)
+        actual, users, chats = app.dispatcher.updates_queue.get_nowait()
+        self.assertIsInstance(actual, raw.types.UpdateConfig)
+        self.assertEqual((users, chats), ({}, {}))
+
+    async def test_native_transport_shutdown(self):
+        pool = await Transport.open(1, 2, bytes(256), ("test", "test", "1", "en", "en"), False, None)
+        updates = pool.next_updates()
+        pool.close()
+        self.assertIsNone(await asyncio.wait_for(updates, 5))
+
     def test_file_ids(self):
         doc = "BQACAgIAAx0CAAGgr9AAAgmPX7b4UxbjNoFEO_L0I4s6wrXNJA8AAgQAA4GkuUm9FFvIaOhXWR4E"
         decoded = FileId.decode(doc)
@@ -24,6 +84,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.dzsession"
             client = await Client.open(1, "hash", path)
+            self.assertIsInstance(client, NativeClient)
             with self.assertRaisesRegex(RuntimeError, "in use"):
                 await Client.open(1, "hash", path)
             await client.close()

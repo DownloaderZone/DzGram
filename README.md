@@ -26,15 +26,15 @@
 
 ### Native Rust branch
 
-This branch adds an independent [Rust client and Python bindings](RUST.md).
-Run `cargo test` for the Rust crate or `python -m pip install ./bindings`
-to use `dzgram_rs`. The native API is experimental and has partial feature
-coverage. The original Python package and its instructions follow below.
+Build this branch with `python -m pip install .` using stable Rust and CPython.
+Use `from dzgram import Client, filters` for a named client, or
+`await Client.open(api_id, api_hash)` for the standalone Rust client.
+Both use Telegram layer 240. See [Rust and Python examples](RUST.md).
 
 > Elegant, modern and asynchronous Telegram MTProto API framework in Python for users and bots
 
 ``` python
-from pyrogram import Client, filters
+from dzgram import Client, filters
 
 app = Client("my_account")
 
@@ -64,7 +64,7 @@ identity (bot API alternative) using Python.
 ### Installing
 
 ``` bash
-pip3 install dzgram
+python -m pip install .
 ```
 
 ### Transfer performance

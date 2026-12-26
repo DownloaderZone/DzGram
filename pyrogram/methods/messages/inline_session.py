@@ -32,7 +32,7 @@ async def get_session(client: "pyrogram.Client", dc_id: int):
         if client.media_sessions.get(dc_id):
             return client.media_sessions[dc_id]
 
-        session = client.media_sessions[dc_id] = Session(
+        session = client.media_sessions[dc_id] = getattr(client, "_session_factory", Session)(
             client, dc_id,
             await Auth(client, dc_id, await client.storage.test_mode()).create(),
             await client.storage.test_mode(), is_media=True
