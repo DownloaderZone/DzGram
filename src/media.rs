@@ -114,7 +114,7 @@ impl Client {
         let id = random_id();
         let mut hash = Md5::new();
         let mut pending = VecDeque::with_capacity(window);
-        let link = self.link(self.home())?;
+        let links = self.media_links(self.home(), size as u64, window)?;
         let mut next = 0;
         let mut retry = VecDeque::new();
         let mut position = 0;
@@ -136,6 +136,7 @@ impl Client {
                 if !big && attempts == 0 {
                     hash.update(&*data);
                 }
+                let link = &links[part % window.min(links.len())];
                 pending.push_back((part, attempts, link.enqueue(buf).await?));
             }
             let mut wait = 0;
@@ -240,7 +241,6 @@ impl Message {
         let location = json!({"_":location,"id":item["id"],"access_hash":item["access_hash"],"file_reference":item["file_reference"],"thumb_size":thumb});
         let location = encode(&location)?;
         let (_permit, window) = self.client.transfer().await?;
-        let link = self.client.link(dc)?;
         let path = std::path::absolute(path)?;
         let (f, temp) =
             tempfile::NamedTempFile::new_in(path.parent().context("missing parent directory")?)?
@@ -265,12 +265,16 @@ impl Message {
             ));
             next = limit as u64;
         }
+        let links = self.client.media_links(dc, expected.unwrap_or(0), window)?;
+        let lane =
+            |offset: u64, width: usize| (offset / limit as u64) as usize % width.min(links.len());
         let mut attempts = 0;
         let mut written = 0u64;
         while expected != Some(written) {
             if matches!(pending.front(), Some(Chunk::Retry)) {
                 pending[0] = Chunk::Pending(
-                    link.enqueue(download_request(&location, written, limit))
+                    links[lane(written, window)]
+                        .enqueue(download_request(&location, written, limit))
                         .await?,
                 );
             }
@@ -279,7 +283,8 @@ impl Message {
                 && !matches!(pending.front(), Some(Chunk::Ready(Err(_))))
             {
                 pending.push_back(Chunk::Pending(
-                    link.enqueue(download_request(&location, next, limit))
+                    links[lane(next, window)]
+                        .enqueue(download_request(&location, next, limit))
                         .await?,
                 ));
                 next += limit as u64;

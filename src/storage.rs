@@ -14,6 +14,11 @@ pub struct State {
     pub me: Option<i64>,
     pub updates: Option<Value>,
 }
+impl State {
+    pub fn keys_present(&self, dc: i32) -> bool {
+        self.keys.contains_key(&dc)
+    }
+}
 pub struct Store {
     pub data: Mutex<State>,
     file: Mutex<Option<(PathBuf, File)>>,

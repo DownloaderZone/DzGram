@@ -1,5 +1,8 @@
 # DzGram for Rust and Python
 
+[Python API](docs/python.md) · [Transfer benchmarks](#transfer-performance) ·
+[Build the docs](CONTRIBUTING.md)
+
 DzGram implements Telegram MTProto and the layer 240 schema in Rust on Tokio.
 Python imports the same client through PyO3. The wheel has no Python runtime
 dependencies. [WarpCrypto](https://docs.rs/warpcrypto/) handles AES-IGE and
@@ -71,7 +74,7 @@ if not await app.is_authorized():
         await app.check_password(getpass("Two-step verification password: "))
 ```
 
-See the [Python signatures](dzgram/_native.pyi) for the native binding API.
+See the [generated Python API](docs/python.md) for signatures and defaults.
 Chats accept usernames, `"me"`, `"self"`, or signed Bot API dialog IDs. If
 Telegram needs an access hash for a numeric ID, load dialogs or resolve a
 username first. Text defaults to plain text; `send_message` also accepts
@@ -86,26 +89,111 @@ the file again. A unique ID alone cannot be used to send media.
 
 ## Transfer performance
 
-The Rust transport tracks up to 32 outstanding requests per datacenter.
-Uploads and known-size downloads use eight parts in flight by default.
+Starting in `3.0.0a7`, large transfers use a shared pool of **four media
+connections per datacenter** by default. Messaging stays on the primary
+connection. Uploads and known-size downloads use eight parts in flight
+per file across the pool. Each connection tracks up to 32 outstanding RPCs.
 Uploads use 512 KiB parts. Downloads of at least 1 MiB use 1 MiB parts.
-For Telegram `FLOOD_WAIT` responses of 1–30 seconds, downloads pause, halve
+For Telegram `FLOOD_WAIT` responses of 1–30 seconds, transfers pause, halve
 the window and retry only missing parts, up to three retries per offset.
+A transport `-429` has no wait duration, so the client pauses for 30 seconds.
+Longer flood waits surface to the caller. The final send operation is never
+automatically repeated by the transfer retry loop. Keep the source unchanged
+until the upload finishes because retries reread parts from disk.
 Four file operations can run concurrently per client; additional files wait.
 Unknown-size downloads use one request at a time to detect the end safely.
 
 ```python
-app = await Client.open(api_id, api_hash, "bot.dzsession", transfer_window=8)
-# Optional: for a link that gets throttled on concurrent downloads.
-await message.download_media("output.bin", download_window=1)
+# Try a wider pool on a high-latency link. Measure before adopting it.
+app = await Client.open(api_id, api_hash, "bot.dzsession",
+                        transfer_window=16, media_connections=8)
+await message.download_media("output.bin", download_window=8)
 ```
 
-`transfer_window` accepts 1–16. In Rust use `Client::open_with_window`.
-Start with 8, lower it for memory-constrained hosts, or try 16 on a
-high-latency link. Each extra slot can hold up to 1 MiB of file data
-per transfer, plus transport buffers. The window does not bypass Telegram limits.
+`media_connections` accepts 1–8 and `transfer_window` accepts 1–16.
+In Rust use `Client::open_with_pool(api_id, hash, path, 8, 4)`. Connections
+open on demand, at most two at a time, and close after 30 seconds idle.
+The client uses at most one connection per 4 MiB of file size (rounded up)
+and never more than the request window. Files up to 4 MiB, single-request
+windows and `media_connections=1` use the primary connection.
+Each extra request slot can hold up to 1 MiB per transfer plus transport
+buffers. Reduce the window if Telegram throttles requests.
 
-To compare local binary encoding and encrypted loopback throughput:
+### Live Telegram comparison
+
+These transfers used Saved Messages on a Linux server with a DC 4
+user account. Each row represents one run with a matching SHA-256 digest
+and verified deletion. The 12 MiB samples came from the previous tuning
+round (`3.0.0a4`–`3.0.0a5`); larger files used `3.0.0a6`.
+Windows are the initial number of requests in flight; throttling
+can reduce them during a run.
+
+| Size | Upload window | Download window | Upload (MiB/s) | Download (MiB/s) |
+|---|---:|---:|---:|---:|
+| 12 MiB | 1 | 1 | 6.82 | 5.77 |
+| 12 MiB | 2 | 2 | 6.08 | 3.89 |
+| 12 MiB | 4 | 4 | 13.21 | 4.16 |
+| 12 MiB | 8 | 8 | 14.61 | 4.44 |
+| 12 MiB | 16 | 16 | 10.52 | 4.33 |
+| 12 MiB | 8 | 1 | 14.09 | 9.63 |
+| 128 MiB | 1 | 1 | 4.90 | 5.25 |
+| 256 MiB | 1 | 1 | 7.88 | 5.22 |
+| 256 MiB | 8 | 1 | 6.79 | 5.44 |
+
+An earlier 256 MiB upload stopped on transport error `-429` before
+upload retries were implemented. The completed 8/1 run took 37.68 s
+to upload and 47.05 s to download, including any waits.
+
+To reproduce a live run, install DzGram and set `TG_ID` and `TG_HASH`
+privately. Use a dedicated, signed-in **user** session with no other
+client accessing it. The benchmark uploads random data to Saved Messages,
+downloads it, checks SHA-256, deletes the message and checks deletion.
+Allow space for the selected size plus filesystem overhead and at least
+twice the selected size in network traffic. The script removes its local
+source before downloading to reduce peak disk usage.
+An interrupted process can leave a test message in Saved Messages.
+
+```sh
+python tools/benchmark_telegram.py test.dzsession --mib 256 --connections 1 --upload 8 --download 1
+python tools/benchmark_telegram.py test.dzsession --mib 256 --connections 4 --upload 8 --download 8
+```
+
+For a comparison with the [Python client at `98d1e80`](https://github.com/DownloaderZone/DzGram/tree/98d1e80),
+install that revision in a separate virtual environment. Set `TG_SESSION`
+privately to a dedicated legacy user session string, alongside `TG_ID` and
+`TG_HASH`. Run the same script from this branch using that environment:
+
+```sh
+python tools/benchmark_telegram.py --legacy --mib 256
+```
+
+The Python client uses its default media pools. For a normal user it can
+open up to 16 upload connections and eight download connections. Rust
+through `3.0.0a6` multiplexed requests over one connection per datacenter.
+The new Rust pool shares connections across uploads and downloads. Both clients
+use WarpCrypto. These tests compare complete clients, including their network
+strategies; they cannot isolate the cost of Python versus Rust.
+
+The upload timer includes sending the document. The download timer includes
+writing the file and any flood waits. Random data generation, SHA-256 checks
+and message cleanup are outside the timers. Routing, account limits and
+Telegram load vary; repeat runs before choosing settings.
+
+### Local large-file comparison
+
+Windows release build, one run per configuration. A local file-backed
+fixture exercises the Rust client's upload, TL encoding/decoding, ordered
+download and disk writes. It excludes TCP, encryption and Telegram limits.
+All four SHA-256 checks passed. The extra 37 bytes test a partial last part.
+
+| Size | Window (both directions) | Upload (MiB/s) | Download (MiB/s) |
+|---|---:|---:|---:|
+| 256 MiB | 1 | 86.75 | 101.44 |
+| 256 MiB | 8 | 110.83 | 64.82 |
+| 1 GiB + 37 B | 1 | 161.81 | 120.07 |
+| 1 GiB + 37 B | 8 | 169.16 | 143.98 |
+
+Run all offline benchmarks with at least 3.1 GiB of temporary space:
 
 ```sh
 cargo test --release --locked --lib bench_ -- --ignored --nocapture --test-threads=1

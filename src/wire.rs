@@ -136,6 +136,7 @@ impl Connection {
         api: i32,
         store: &Store,
         updates: mpsc::Sender<Result<V>>,
+        media: bool,
     ) -> Result<Self> {
         ensure!((1..=5).contains(&dc), "unsupported datacenter");
         let mut stream = TcpStream::connect((DC[dc as usize - 1], 443)).await?;
@@ -150,6 +151,7 @@ impl Connection {
         let (auth, salt) = match store.key(dc) {
             Some(pair) => pair,
             None => {
+                ensure!(!media, "media connection needs an established key");
                 let pair = auth::negotiate(&mut socket, dc).await?;
                 store.set_key(dc, &pair.0, pair.1)?;
                 pair
@@ -165,14 +167,19 @@ impl Connection {
             ack: vec![],
             updates,
         };
-        let config = encode(&json!({"_":"help.getConfig"}))?;
+        let mut config = encode(&json!({"_":"help.getConfig"}))?;
+        if media {
+            config = encode(&json!({"_":"invokeWithoutUpdates","query":binary(&config)}))?;
+        }
         let init = encode(
             &json!({"_":"initConnection","api_id":api,"device_model":"DzGram","system_version":std::env::consts::OS,
             "app_version":env!("CARGO_PKG_VERSION"),"system_lang_code":"en","lang_pack":"","lang_code":"en","query":binary(&config)}),
         )?;
         let request = encode(&json!({"_":"invokeWithLayer","layer":LAYER,"query":binary(&init)}))?;
         conn.request(&request).await??;
-        store.set_key(dc, &conn.auth, conn.salt)?;
+        if !media {
+            store.set_key(dc, &conn.auth, conn.salt)?;
+        }
         Ok(conn)
     }
     async fn send(&mut self, body: &[u8], content: bool) -> Result<i64> {
@@ -312,6 +319,7 @@ impl Connection {
         &mut self,
         rx: &mut mpsc::Receiver<Request>,
         pending: &mut HashMap<i64, Pending>,
+        media: bool,
     ) -> Result<()> {
         loop {
             let now = Instant::now();
@@ -353,6 +361,7 @@ impl Connection {
                 }
                 _=sleep_until(wake)=>{
                     if deadline.is_some(){continue}
+                    if media {return Ok(())}
                     let mut ping=0xf3427b8cu32.to_le_bytes().to_vec();
                     ping.extend(random_id().to_le_bytes());ping.extend(75i32.to_le_bytes());
                     timeout(Duration::from_secs(15),self.send(&ping,false)).await??;
@@ -429,22 +438,32 @@ impl Link {
         store: Arc<Store>,
         updates: mpsc::Sender<Result<V>>,
         mut stop: watch::Receiver<bool>,
+        gate: Option<Arc<tokio::sync::Semaphore>>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<Request>(32);
         tokio::spawn(async move {
+            let media = gate.is_some();
             let run = async {
                 while let Some((body, reply)) = rx.recv().await {
                     if reply.is_closed() {
                         continue;
                     }
-                    let mut conn = match timeout(
+                    let permit = match gate.as_ref() {
+                        Some(s) => Some(s.acquire().await.expect("private connection gate")),
+                        None => None,
+                    };
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let connected = timeout(
                         Duration::from_secs(60),
-                        Connection::connect(dc, api, &store, updates.clone()),
+                        Connection::connect(dc, api, &store, updates.clone(), media),
                     )
                     .await
                     .context("Telegram connect timeout")
-                    .and_then(|r| r)
-                    {
+                    .and_then(|r| r);
+                    drop(permit);
+                    let mut conn = match connected {
                         Ok(conn) => conn,
                         Err(e) => {
                             let _ = reply.send(Err(e));
@@ -455,14 +474,14 @@ impl Link {
                     let result = async {
                         conn.submit(Pending::new((body, reply)), &mut pending)
                             .await?;
-                        conn.serve(&mut rx, &mut pending).await
+                        conn.serve(&mut rx, &mut pending, media).await
                     }
                     .await;
                     if let Err(error) = result {
                         for (_, call) in pending {
                             let _ = call.reply.send(Err(anyhow::anyhow!("{error}")));
                         }
-                        if store.data.lock().unwrap().home == dc {
+                        if !media && store.data.lock().unwrap().home == dc {
                             let _ = updates.try_send(Err(error));
                         }
                     }
@@ -551,7 +570,8 @@ mod tests {
         let (mut conn, mut server, _rx) = pair().await?;
         let (tx, mut rx) = mpsc::channel(8);
         let link = Link(tx);
-        let worker = tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new()).await });
+        let worker =
+            tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new(), false).await });
         timeout(Duration::from_secs(5), async {
             let mut replies = vec![];
             for i in 0..4i32 {
@@ -595,7 +615,7 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(32);
             let link = Link(tx);
             let worker =
-                tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new()).await });
+                tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new(), false).await });
             let mock = tokio::spawn(async move {
                 let (mut read, mut write) = server.split();
                 let (tx, mut rx) = mpsc::channel::<(Instant, i64)>(64);

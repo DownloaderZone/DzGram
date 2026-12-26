@@ -105,6 +105,9 @@ struct Inner {
     hash: String,
     store: Arc<Store>,
     links: Mutex<HashMap<i32, Arc<Link>>>,
+    media: Mutex<HashMap<i32, Vec<Arc<Link>>>>,
+    media_connections: usize,
+    connecting: Arc<Semaphore>,
     login: AsyncMutex<Login>,
     stop: watch::Sender<bool>,
     tx: mpsc::Sender<Result<V>>,
@@ -128,6 +131,21 @@ impl Client {
         path: Option<PathBuf>,
         transfer_window: usize,
     ) -> Result<Self> {
+        Self::open_with_pool(api_id, api_hash, path, transfer_window, 4).await
+    }
+    /// Share up to `media_connections` (1–8) media connections per DC.
+    /// Set this to one to reuse the primary connection for all requests.
+    pub async fn open_with_pool(
+        api_id: i32,
+        api_hash: String,
+        path: Option<PathBuf>,
+        transfer_window: usize,
+        media_connections: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=8).contains(&media_connections),
+            "media_connections must be between 1 and 8"
+        );
         ensure!(
             (1..=16).contains(&transfer_window),
             "transfer_window must be between 1 and 16"
@@ -145,6 +163,9 @@ impl Client {
             transfers: Semaphore::new(4),
             transfer_window,
             links: Mutex::default(),
+            media: Mutex::default(),
+            media_connections,
+            connecting: Arc::new(Semaphore::new(2)),
             login: AsyncMutex::new(Login::Idle),
             stop: watch::channel(false).0,
             tx,
@@ -165,6 +186,7 @@ impl Client {
         self.0.stop.send_replace(true);
         self.0.transfers.close();
         self.0.links.lock().unwrap().clear();
+        self.0.media.lock().unwrap().clear();
         self.0.store.save(true)
     }
     pub(crate) fn home(&self) -> i32 {
@@ -198,9 +220,35 @@ impl Client {
                     self.0.store.clone(),
                     self.0.tx.clone(),
                     self.0.stop.subscribe(),
+                    None,
                 ))
             })
             .clone())
+    }
+    pub(crate) fn media_links(&self, dc: i32, size: u64, window: usize) -> Result<Vec<Arc<Link>>> {
+        let count = self
+            .0
+            .media_connections
+            .min(window)
+            .min(size.div_ceil(4 << 20) as usize);
+        // Only the primary connection may negotiate a new authorization key.
+        if count < 2 || !self.0.store.data.lock().unwrap().keys_present(dc) {
+            return Ok(vec![self.link(dc)?]);
+        }
+        let mut pools = self.0.media.lock().unwrap();
+        ensure!(!*self.0.stop.borrow(), "client closed");
+        let pool = pools.entry(dc).or_default();
+        while pool.len() < count {
+            pool.push(Arc::new(Link::start(
+                dc,
+                self.0.api,
+                self.0.store.clone(),
+                self.0.tx.clone(),
+                self.0.stop.subscribe(),
+                Some(self.0.connecting.clone()),
+            )));
+        }
+        Ok(pool[..count].to_vec())
     }
     /// Submit a serialized TL function and return the raw TL response.
     pub async fn invoke_raw(&self, request: &[u8]) -> Result<Vec<u8>> {
@@ -571,6 +619,76 @@ impl Client {
 mod tests {
     use super::*;
     use crate::InputMessage;
+    #[tokio::test]
+    async fn media_pool_reuses_links_and_stripes_both_directions() -> Result<()> {
+        const MIB: usize = 1 << 20;
+        let size = 5 * MIB + 37;
+        let client = Client::open_with_pool(1, "test".into(), None, 8, 2).await?;
+        let primary = Link::fixture(move |q| {
+            assert_eq!(kind(&q), "messages.sendMedia");
+            assert_eq!(q["media"]["file"]["parts"], 11);
+            let msg = json!({"_":"message","id":13,"date":42,"peer_id":{"_":"peerUser","user_id":9},"message":"",
+                "media":{"_":"messageMediaDocument","document":{"_":"document","id":4,"access_hash":23,"file_reference":"","date":42,
+                    "mime_type":"application/octet-stream","size":size,"dc_id":2,"attributes":[]}}});
+            Ok(
+                json!({"_":"updates","updates":[{"_":"updateNewMessage","message":msg,"pts":2,"pts_count":1}],"users":[],"chats":[],"date":42,"seq":1}),
+            )
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(primary));
+        assert_eq!(client.media_links(2, size as u64, 8)?.len(), 1);
+        client
+            .0
+            .store
+            .set_key(2, &crate::crypto::AuthKey::from_bytes([7; 256]), 0)?;
+        let mut pool = vec![];
+        for index in 0..2 {
+            let mut uploaded = 0;
+            pool.push(Arc::new(Link::fixture(move |q| {
+                match kind(&q) {
+                    "upload.saveFilePart" => {
+                        let part = index + 2 * uploaded;
+                        assert_eq!(q["file_part"],part);
+                        assert!(bytes(&q["bytes"])?.iter().all(|&v|v == (part / 2) as u8));
+                        uploaded+=1;
+                        Ok(json!({"_":"boolTrue"}))
+                    }
+                    "upload.getFile" => {
+                        let offset = usize::try_from(num(&q["offset"])?)?;
+                        assert_eq!((offset/MIB)%2,index);
+                        assert_eq!(uploaded,6-index);
+                        Ok(json!({"_":"upload.file","mtime":1,"type":{"_":"storage.fileUnknown"},"bytes":binary(&vec![(offset/MIB) as u8; MIB.min(size-offset)])}))
+                    }
+                    other => bail!("unexpected request {other}"),
+                }
+            })));
+        }
+        client.0.media.lock().unwrap().insert(2, pool);
+        let links = client.media_links(2, 64 << 20, 16)?;
+        assert_eq!(links.len(), 2);
+        assert!(Arc::ptr_eq(
+            &links[1],
+            &client.media_links(2, 64 << 20, 8)?[1]
+        ));
+        assert!(Arc::ptr_eq(
+            &client.link(2)?,
+            &client.media_links(2, 4 << 20, 8)?[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &client.link(2)?,
+            &client.media_links(2, 64 << 20, 1)?[0]
+        ));
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("input.bin");
+        let dst = dir.path().join("output.bin");
+        let data: Vec<_> = (0..size).map(|i| (i / MIB) as u8).collect();
+        std::fs::write(&src, &data)?;
+        let msg = client.send_file("me", &src, "", false).await?;
+        assert!(msg.download_media(&dst).await?);
+        assert!(std::fs::read(dst)? == data);
+        client.close().await?;
+        assert!(client.media_links(2, 64 << 20, 8).is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn closing_interrupts_upload_backoff() -> Result<()> {
         let client = Client::open_with_window(1, "test".into(), None, 1).await?;

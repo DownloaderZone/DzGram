@@ -75,6 +75,12 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             await reopened.close()
 
     async def test_transfer_window(self):
+        for n in (1, 4, 8):
+            client = await Client.open(1, "hash", media_connections=n)
+            await client.close()
+        for n in (0, 9):
+            with self.assertRaisesRegex(RuntimeError, "media_connections"):
+                await Client.open(1, "hash", media_connections=n)
         for n in (1, 16):
             client = await Client.open(1, "hash", transfer_window=n)
             await client.close()
