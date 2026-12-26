@@ -4,12 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "dzgram"
-version = "3.0.0a1"
+version = "3.0.0a2"
 description = "Async Telegram MTProto client powered by Rust"
 requires-python = ">=3.9"
 readme = "README.md"
 license = "LGPL-3.0-or-later"
-license-files = ["COPYING", "COPYING.lesser", "NOTICE", "vendor/LICENSE-MIT"]
+license-files = ["COPYING", "COPYING.lesser", "NOTICE"]
 
 [project.urls]
 Repository = "https://github.com/DownloaderZone/DzGram"
@@ -19,7 +19,7 @@ manifest-path = "bindings/Cargo.toml"
 module-name = "dzgram._native"
 python-source = "."
 locked = true
-exclude = ["**/__pycache__/**", "**/*.pyc"]
+exclude = ["**/__pycache__/**", "**/*.pyc", ".pytest_cache/**", "**/.pytest_cache/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["bindings/tests"]

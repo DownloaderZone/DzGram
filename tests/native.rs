@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[test]
 fn native_schema_covers_dzgram_layer() {
     use dzgram::telegram::tl;
-    let schema = include_str!("../vendor/grammers-tl-types/tl/api.tl");
+    let schema = include_str!("../src/api.tl");
     assert!(
         schema
             .lines()

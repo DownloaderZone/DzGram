@@ -207,7 +207,7 @@ impl Message {
     }
     #[getter]
     fn date(&self) -> i64 {
-        self.0.date().as_second()
+        self.0.date()
     }
     #[getter]
     fn reply_to_message_id(&self) -> Option<i32> {
@@ -220,23 +220,23 @@ impl Message {
     }
     fn edit<'a>(&self, py: Python<'a>, text: String) -> Awaitable<'a> {
         let message = self.0.clone();
-        run(py, async move { Ok(message.edit(text).await?) })
+        run(py, async move { message.edit(text).await })
     }
     fn delete<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let message = self.0.clone();
-        run(py, async move { Ok(message.delete().await?) })
+        run(py, async move { message.delete().await })
     }
     fn download_media<'a>(&self, py: Python<'a>, path: PathBuf) -> Awaitable<'a> {
         let message = self.0.clone();
-        run(py, async move { Ok(message.download_media(path).await?) })
+        run(py, async move { message.download_media(path).await })
     }
     fn pin<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let message = self.0.clone();
-        run(py, async move { Ok(message.pin().await?) })
+        run(py, async move { message.pin().await })
     }
     fn unpin<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let message = self.0.clone();
-        run(py, async move { Ok(message.unpin().await?) })
+        run(py, async move { message.unpin().await })
     }
 }
 
@@ -295,22 +295,18 @@ impl Client {
         let c = self.0.clone();
         run(py, async move {
             let peer = c.resolve_peer(&chat.key()).await?;
-            Ok(Dialog::from(&c.raw().resolve_peer(peer).await?))
+            Ok(Dialog::from(&c.get_chat(peer).await?))
         })
     }
     #[pyo3(signature=(limit=100))]
     fn get_dialogs<'a>(&self, py: Python<'a>, limit: usize) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move {
-            let mut dialogs = c.raw().iter_dialogs();
-            let mut result = Vec::new();
-            while result.len() < limit {
-                let Some(d) = dialogs.next().await? else {
-                    break;
-                };
-                result.push(Dialog::from(d.peer()));
-            }
-            Ok(result)
+            Ok(c.get_dialogs(limit)
+                .await?
+                .iter()
+                .map(Dialog::from)
+                .collect::<Vec<_>>())
         })
     }
     #[pyo3(signature=(chat, text, *, parse_mode=None, reply_to=None))]
@@ -417,7 +413,7 @@ impl Client {
         let c = self.0.clone();
         run(py, async move {
             let peer = c.resolve_peer(&chat.key()).await?;
-            Ok(c.raw().delete_messages(peer, &ids).await?)
+            c.delete_messages(peer, &ids).await
         })
     }
     fn invoke_raw<'a>(&self, py: Python<'a>, request: Vec<u8>) -> Awaitable<'a> {

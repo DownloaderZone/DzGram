@@ -1,9 +1,6 @@
 //! DzGram file IDs, ported from pyrogram/file_id.py and pyrogram/utils.py.
 //! Copyright 2017-present Dan and 2024-present Downloader Zone (LGPL-3.0-or-later).
-use crate::{
-    Client, InputMessage, Message, Result,
-    telegram::tl::{self, Deserializable, Serializable},
-};
+use crate::{Client, InputMessage, Message, Result, tl};
 use anyhow::{Context, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -61,13 +58,13 @@ impl FileUniqueId {
     pub fn decode(value: &str) -> Result<Self> {
         let bytes = unpack(value)?;
         let mut buf = tl::Cursor::from_slice(&bytes);
-        let id = match i32::deserialize(&mut buf)? {
-            0 => Self::Web(String::deserialize(&mut buf)?),
+        let id = match buf.int()? {
+            0 => Self::Web(buf.string()?),
             1 => Self::Photo {
-                volume_id: i64::deserialize(&mut buf)?,
-                local_id: i32::deserialize(&mut buf)?,
+                volume_id: buf.long()?,
+                local_id: buf.int()?,
             },
-            2 => Self::Document(i64::deserialize(&mut buf)?),
+            2 => Self::Document(buf.long()?),
             _ => bail!("unsupported unique file type"),
         };
         ensure!(buf.pos() == bytes.len(), "trailing unique file ID data");
@@ -79,7 +76,7 @@ impl FileUniqueId {
         match self {
             Self::Web(url) => {
                 bytes.extend(0i32.to_le_bytes());
-                bytes.extend(url.to_bytes());
+                bytes.extend(tl::pack(url.as_bytes()));
             }
             Self::Photo {
                 volume_id,
@@ -121,34 +118,25 @@ impl FileId {
             0
         };
         let mut buf = tl::Cursor::from_slice(&data);
-        let flags = i32::deserialize(&mut buf)?;
+        let flags = buf.int()?;
         let file_type = flags & !(WEB | HAS_REFERENCE);
         ensure!(
             (0..=17).contains(&file_type),
             "unknown file_type {file_type}"
         );
-        let dc_id = i32::deserialize(&mut buf)?;
-        let url = (flags & WEB != 0)
-            .then(|| String::deserialize(&mut buf))
-            .transpose()?;
+        let dc_id = buf.int()?;
+        let url = (flags & WEB != 0).then(|| buf.string()).transpose()?;
         let file_reference = if flags & HAS_REFERENCE != 0 {
-            Vec::<u8>::deserialize(&mut buf)?
+            buf.blob()?.to_vec()
         } else {
             Vec::new()
         };
-        let media_id = url
-            .is_none()
-            .then(|| i64::deserialize(&mut buf))
-            .transpose()?;
-        let access_hash = i64::deserialize(&mut buf)?;
+        let media_id = url.is_none().then(|| buf.long()).transpose()?;
+        let access_hash = buf.long()?;
         let location = data[buf.pos()..].to_vec();
         if url.is_none() && matches!(file_type, 0..=2 | 11 | 12) {
-            let _volume = i64::deserialize(&mut buf)?;
-            let source = if major < 4 {
-                0
-            } else {
-                i32::deserialize(&mut buf)?
-            };
+            let _volume = buf.long()?;
+            let source = if major < 4 { 0 } else { buf.int()? };
             let required = match source {
                 0 | 1 => 12,
                 2..=4 => 20,
@@ -183,10 +171,10 @@ impl FileId {
         let mut data = flags.to_le_bytes().to_vec();
         data.extend(self.dc_id.to_le_bytes());
         if let Some(url) = &self.url {
-            data.extend(url.to_bytes());
+            data.extend(tl::pack(url.as_bytes()));
         }
         if !self.file_reference.is_empty() {
-            data.extend(self.file_reference.to_bytes());
+            data.extend(tl::pack(&self.file_reference));
         }
         if let Some(id) = self.media_id {
             data.extend(id.to_le_bytes());
@@ -200,42 +188,19 @@ impl FileId {
         pack(&data)
     }
 
-    pub fn into_media(self, spoiler: bool) -> Result<tl::enums::InputMedia> {
+    pub fn into_media(self, spoiler: bool) -> Result<serde_json::Value> {
         let id = self
             .media_id
             .context("web file ID cannot be sent as cached media")?;
-        let access_hash = self.access_hash;
-        let file_reference = self.file_reference;
-        match self.file_type {
+        let kind = match self.file_type {
             0 | 1 => bail!("thumbnails and profile photos are download-only"),
-            2 | 11 | 12 => Ok(tl::types::InputMediaPhoto {
-                id: tl::types::InputPhoto {
-                    id,
-                    access_hash,
-                    file_reference,
-                }
-                .into(),
-                spoiler,
-                live_photo: false,
-                ttl_seconds: None,
-                video: None,
-            }
-            .into()),
-            _ => Ok(tl::types::InputMediaDocument {
-                id: tl::types::InputDocument {
-                    id,
-                    access_hash,
-                    file_reference,
-                }
-                .into(),
-                spoiler,
-                video_cover: None,
-                video_timestamp: None,
-                ttl_seconds: None,
-                query: None,
-            }
-            .into()),
-        }
+            2 | 11 | 12 => "Photo",
+            _ => "Document",
+        };
+        Ok(
+            serde_json::json!({"_":format!("inputMedia{kind}"),"spoiler":spoiler,
+            "id":{"_":format!("input{kind}"),"id":id,"access_hash":self.access_hash,"file_reference":tl::binary(&self.file_reference)}}),
+        )
     }
 }
 

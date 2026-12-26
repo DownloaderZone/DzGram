@@ -1,0 +1,265 @@
+//! Layer schema interpreter. Binary fields use base64 in the dynamic representation.
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value as V, json};
+use std::{collections::HashMap, sync::LazyLock};
+
+pub const LAYER: i32 = 240;
+const VECTOR: u32 = 0x1cb5c415;
+struct Field {
+    name: &'static str,
+    kind: &'static str,
+    flag: Option<(&'static str, u32)>,
+}
+struct Def {
+    name: &'static str,
+    fields: Vec<Field>,
+}
+#[derive(Default)]
+struct Schema {
+    ids: HashMap<&'static str, u32>,
+    defs: HashMap<u32, Def>,
+}
+static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
+    let mut schema = Schema::default();
+    for line in include_str!("api.tl")
+        .lines()
+        .chain(include_str!("auth_key.tl").lines())
+    {
+        let Some((left, _)) = line.trim().split_once(" = ") else {
+            continue;
+        };
+        let mut words = left.split_whitespace();
+        let Some((name, id)) = words.next().and_then(|s| s.split_once('#')) else {
+            continue;
+        };
+        let id = u32::from_str_radix(id, 16).expect("schema constructor");
+        let mut fields = vec![];
+        for word in words.filter(|w| !w.starts_with('{')) {
+            let Some((name, ty)) = word.split_once(':') else {
+                continue;
+            };
+            let (flag, kind) = if let Some((f, k)) = ty.split_once('?') {
+                let (group, n) = f.split_once('.').unwrap();
+                (Some((group, 1u32 << n.parse::<u32>().unwrap())), k)
+            } else {
+                (None, ty)
+            };
+            fields.push(Field { name, kind, flag });
+        }
+        schema.ids.insert(name, id);
+        schema.defs.insert(id, Def { name, fields });
+    }
+    schema
+});
+pub fn name_for_id(id: u32) -> &'static str {
+    SCHEMA.defs.get(&id).map_or("(unknown)", |d| d.name)
+}
+pub fn binary(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+pub fn bytes(v: &V) -> Result<Vec<u8>> {
+    Ok(STANDARD.decode(v.as_str().context("missing binary value")?)?)
+}
+pub fn kind(v: &V) -> &str {
+    v["_"].as_str().unwrap_or_default()
+}
+pub fn num(v: &V) -> Result<i64> {
+    v.as_i64().context("expected integer")
+}
+pub fn list(v: &V) -> &[V] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+pub fn pack(data: &[u8]) -> Vec<u8> {
+    let mut out = if data.len() < 254 {
+        vec![data.len() as u8]
+    } else {
+        ((data.len() as u32) << 8 | 254).to_le_bytes().to_vec()
+    };
+    out.extend(data);
+    out.resize(out.len().next_multiple_of(4), 0);
+    out
+}
+pub struct Cursor<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+impl<'a> Cursor<'a> {
+    pub fn from_slice(data: &'a [u8]) -> Self {
+        Self { data, at: 0 }
+    }
+    pub fn pos(&self) -> usize {
+        self.at
+    }
+    pub fn rest(&self) -> &'a [u8] {
+        &self.data[self.at..]
+    }
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let part = self.rest().get(..n).context("truncated TL data")?;
+        self.at += n;
+        Ok(part)
+    }
+    pub fn int(&mut self) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into()?))
+    }
+    pub fn long(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into()?))
+    }
+    pub fn blob(&mut self) -> Result<&'a [u8]> {
+        let first = self.take(1)?[0];
+        let len = match first {
+            255 => bail!("bad length"),
+            254 => {
+                let b = self.take(3)?;
+                u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
+            }
+            n => n as usize,
+        };
+        let b = self.take(len)?;
+        self.take((4 - self.at % 4) % 4)?;
+        Ok(b)
+    }
+    pub fn string(&mut self) -> Result<String> {
+        Ok(String::from_utf8(self.blob()?.to_vec())?)
+    }
+    fn read(&mut self, ty: &str, depth: usize) -> Result<V> {
+        ensure!(depth < 64, "TL nesting limit");
+        Ok(match ty {
+            "int" => json!(self.int()?),
+            "long" => json!(self.long()?),
+            "double" => json!(f64::from_bits(self.long()? as u64)),
+            "int128" => json!(binary(self.take(16)?)),
+            "int256" => json!(binary(self.take(32)?)),
+            "string" => json!(self.string()?),
+            "bytes" => json!(binary(self.blob()?)),
+            "true" => V::Bool(true),
+            _ => {
+                let id = self.int()? as u32;
+                if id == VECTOR {
+                    let count = self.int()? as usize;
+                    ensure!(
+                        count <= 100_000 && count <= self.rest().len() / 4,
+                        "invalid vector length"
+                    );
+                    let item = ty
+                        .strip_prefix("Vector<")
+                        .and_then(|s| s.strip_suffix('>'))
+                        .unwrap_or("");
+                    let mut items = Vec::new();
+                    for _ in 0..count {
+                        items.push(self.read(item, depth + 1)?);
+                    }
+                    return Ok(V::Array(items));
+                }
+                let def = SCHEMA
+                    .defs
+                    .get(&id)
+                    .with_context(|| format!("unknown TL constructor {id:#x}"))?;
+                if matches!(def.name, "boolTrue" | "boolFalse") {
+                    return Ok(V::Bool(def.name == "boolTrue"));
+                }
+                let mut value = json!({"_":def.name});
+                let mut flags = HashMap::new();
+                for f in &def.fields {
+                    if f.kind == "#" {
+                        flags.insert(f.name, self.int()? as u32);
+                        continue;
+                    }
+                    if let Some((group, mask)) = f.flag
+                        && flags.get(group).copied().unwrap_or(0) & mask == 0
+                    {
+                        continue;
+                    }
+                    value[f.name] = self.read(f.kind, depth + 1)?;
+                }
+                value
+            }
+        })
+    }
+    pub fn object(&mut self) -> Result<V> {
+        self.read("", 0)
+    }
+}
+pub fn decode(data: &[u8]) -> Result<V> {
+    let mut cursor = Cursor::from_slice(data);
+    let value = cursor.object()?;
+    ensure!(cursor.rest().is_empty(), "trailing TL data");
+    Ok(value)
+}
+pub fn encode(value: &V) -> Result<Vec<u8>> {
+    let mut out = vec![];
+    write(&mut out, "", value)?;
+    Ok(out)
+}
+fn write(out: &mut Vec<u8>, ty: &str, v: &V) -> Result<()> {
+    match ty {
+        "int" => out.extend(i32::try_from(num(v)?)?.to_le_bytes()),
+        "long" => out.extend(num(v)?.to_le_bytes()),
+        "double" => out.extend(v.as_f64().context("expected double")?.to_le_bytes()),
+        "string" | "bytes" => {
+            let data = if ty == "bytes" {
+                bytes(v)?
+            } else {
+                v.as_str().context("expected string")?.as_bytes().to_vec()
+            };
+            ensure!(data.len() < 1 << 24, "oversized TL field");
+            out.extend(pack(&data))
+        }
+        "int128" | "int256" | "!X" => {
+            let data = bytes(v)?;
+            ensure!(
+                ty == "!X" || data.len() == if ty == "int128" { 16 } else { 32 },
+                "invalid fixed size"
+            );
+            out.extend(data)
+        }
+        "Bool" => out.extend(
+            if v.as_bool().context("expected bool")? {
+                0x997275b5u32
+            } else {
+                0xbc799737
+            }
+            .to_le_bytes(),
+        ),
+        "true" => {}
+        s if s.starts_with("Vector<") => {
+            let items = v.as_array().context("expected vector")?;
+            out.extend(VECTOR.to_le_bytes());
+            out.extend(i32::try_from(items.len())?.to_le_bytes());
+            for item in items {
+                write(out, &s[7..s.len() - 1], item)?;
+            }
+        }
+        _ => {
+            let id = SCHEMA
+                .ids
+                .get(kind(v))
+                .with_context(|| format!("unknown TL name {}", kind(v)))?;
+            let def = &SCHEMA.defs[id];
+            out.extend(id.to_le_bytes());
+            let mut flags = HashMap::new();
+            for f in &def.fields {
+                if let Some((group, mask)) = f.flag
+                    && !v[f.name].is_null()
+                    && (f.kind != "true" || v[f.name] == true)
+                {
+                    *flags.entry(group).or_insert(0u32) |= mask;
+                }
+            }
+            for f in &def.fields {
+                if f.kind == "#" {
+                    out.extend(flags.get(f.name).copied().unwrap_or(0).to_le_bytes());
+                    continue;
+                }
+                if let Some((group, mask)) = f.flag
+                    && flags.get(group).copied().unwrap_or(0) & mask == 0
+                {
+                    continue;
+                }
+                write(out, f.kind, &v[f.name])
+                    .with_context(|| format!("{}.{}", def.name, f.name))?;
+            }
+        }
+    }
+    Ok(())
+}

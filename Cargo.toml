@@ -1,6 +1,5 @@
 [workspace]
 members = ["bindings"]
-exclude = ["vendor"]
 default-members = ["."]
 resolver = "3"
 
@@ -12,17 +11,21 @@ license = "LGPL-3.0-or-later"
 description = "Asynchronous Telegram MTProto client for DzGram"
 repository = "https://github.com/DownloaderZone/DzGram"
 readme = "README.md"
-include = ["src/**/*.rs", "examples/*.rs", "tests/native.rs", "README.md", "COPYING", "COPYING.lesser", "NOTICE"]
+include = ["src/**", "examples/*.rs", "tests/native.rs", "README.md", "COPYING", "COPYING.lesser", "NOTICE"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
-grammers-client = { path = "vendor/grammers-client", features = ["html", "markdown"] }
-grammers-session = { path = "vendor/grammers-session", default-features = false, features = ["serde"] }
+tg-crypto = "0.1.0"
+warpcrypto = "2.2"
+flate2 = "1"
+md-5 = "0.10"
+pulldown-cmark = "0.13"
+html-escape = "0.2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "fs", "time"] }
 
 [profile.dev]
 debug = 0

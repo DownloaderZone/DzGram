@@ -1,8 +1,11 @@
 # DzGram for Rust and Python
 
-The `dzgram` crate runs on Tokio and uses [Grammers](https://docs.rs/grammers-client/0.12.0/)
-for Telegram MTProto layer 240. Python imports the same client through PyO3.
-The wheel has no Python runtime dependencies.
+DzGram implements Telegram MTProto and the layer 240 schema in Rust on Tokio.
+Python imports the same client through PyO3. The wheel has no Python runtime
+dependencies. [WarpCrypto](https://docs.rs/warpcrypto/) handles AES-IGE and
+MTProto 2.0 packet packing and verification. [tg-crypto](https://docs.rs/tg-crypto/)
+provides key exchange primitives, randomness and Telegram's SRP password proof.
+This implementation is experimental. Test with a separate account before deployment.
 
 ## Rust
 
@@ -17,9 +20,11 @@ cargo run --locked --example bot
 The [example](examples/bot.rs) expects `TG_ID`, `TG_HASH`, and `TG_TOKEN` in
 the environment. Set these to your Telegram application ID, API hash, and
 bot token. It replies to `/ping`. For a separate Rust application, depend on
-`dzgram` by local path and use a Tokio runtime. `Client::raw()` gives access
-to the Grammers client, including `invoke` for typed RPCs under
-`dzgram::telegram::tl::functions`. `next_update()` yields all update types.
+`dzgram` by local path and use a Tokio runtime. `Client::invoke()` takes a
+`serde_json::Value`, for example `&json!({"_":"updates.getState"})`.
+The `_` key identifies a TL constructor; binary fields use standard base64.
+`next_update()` yields dynamic TL objects. The previous dependency's generated
+Rust types and iterators are no longer exported.
 
 ## Python
 
@@ -84,10 +89,13 @@ the file again. A unique ID alone cannot be used to send media.
   `.dzsession` file containing **unencrypted authorization keys**. Keep it in
   a private directory. Only one client may open the file at a time. `close()`
   saves peer and update state and releases the lock. It does not log out.
-- Use a fresh path. The file format is incompatible with Pyrogram SQLite
-  sessions and session strings.
-- `dzgram.LAYER` comes from the [Telegram schema](vendor/grammers-tl-types/tl/api.tl).
+- Use a fresh path. The file format is incompatible with previous `.dzsession`
+  files, Pyrogram SQLite sessions and session strings.
+- `dzgram.LAYER` matches the [Telegram schema](src/api.tl).
   `invoke_raw` takes a serialized TL function and returns raw response bytes.
+- The client uses direct IPv4 TCP connections to production datacenters.
+  Transfers are sequential. Account update recovery uses `updates.getDifference`;
+  channel-specific gap recovery and CDN redirects are not implemented.
 - For the previous Python implementation, including `Client("name")`, filters,
   decorators, plugins and generated Python TL classes, use the
   [dev branch](https://github.com/DownloaderZone/DzGram/tree/dev).
