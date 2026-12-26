@@ -10,7 +10,7 @@ import time
 MIB = 1024 * 1024
 
 
-async def benchmark(session, mib, upload, download, legacy=False, connections=4):
+async def benchmark(session, mib, upload, download, legacy=False, connections=8):
     api, digest = int(os.environ["TG_ID"]), os.environ["TG_HASH"]
     if legacy:
         from pyrogram import Client, __version__
@@ -44,15 +44,18 @@ async def benchmark(session, mib, upload, download, legacy=False, connections=4)
             settings = "Python dev defaults" if legacy else f"Rust windows {upload}/{download}, connection cap {connections}"
             print(f"{mib} MiB, {settings}", flush=True)
             start = time.perf_counter()
+            cpu = time.process_time()
             if legacy:
                 msg = await client.send_document("me", str(src))
             else:
                 msg = await client.send_file("me", src)
             try:
                 elapsed = time.perf_counter() - start
-                print(f"Upload: {elapsed:.3f} s, {mib/elapsed:.2f} MiB/s", flush=True)
+                print(f"Upload: {elapsed:.3f} s, {mib/elapsed:.2f} MiB/s, "
+                      f"{time.process_time()-cpu:.3f} CPU s", flush=True)
                 src.unlink()
                 start = time.perf_counter()
+                cpu = time.process_time()
                 if legacy:
                     result = await client.download_media(msg, file_name=str(dst))
                 else:
@@ -60,13 +63,15 @@ async def benchmark(session, mib, upload, download, legacy=False, connections=4)
                 if not result:
                     raise RuntimeError("No document returned")
                 elapsed = time.perf_counter() - start
+                cpu_elapsed = time.process_time() - cpu
                 actual = hashlib.sha256()
                 with dst.open("rb") as f:
                     for block in iter(lambda: f.read(MIB), b""):
                         actual.update(block)
                 if actual.digest() != expected.digest():
                     raise RuntimeError("SHA-256 mismatch")
-                print(f"Download: {elapsed:.3f} s, {mib/elapsed:.2f} MiB/s, SHA-256 OK", flush=True)
+                print(f"Download: {elapsed:.3f} s, {mib/elapsed:.2f} MiB/s, "
+                      f"{cpu_elapsed:.3f} CPU s, SHA-256 OK", flush=True)
             finally:
                 await msg.delete()
                 check = await client.get_messages("me", [msg.id])
@@ -85,9 +90,9 @@ if __name__ == "__main__":
     parser.add_argument("session", type=Path, nargs="?")
     parser.add_argument("--legacy", action="store_true", help="Use Python dev defaults with TG_SESSION")
     parser.add_argument("--mib", type=int, default=256)
-    parser.add_argument("--upload", type=int, default=8, choices=range(1, 17))
-    parser.add_argument("--download", type=int, default=8, choices=range(1, 17))
-    parser.add_argument("--connections", type=int, default=4, choices=range(1, 9))
+    parser.add_argument("--upload", type=int, default=16, choices=range(1, 17))
+    parser.add_argument("--download", type=int, default=16, choices=range(1, 17))
+    parser.add_argument("--connections", type=int, default=8, choices=range(1, 9))
     args = parser.parse_args()
     if not 1 <= args.mib <= 2000:
         parser.error("Choose a size of 1–2000 MiB")

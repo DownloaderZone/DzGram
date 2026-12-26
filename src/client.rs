@@ -119,10 +119,10 @@ struct Inner {
 /// A shared Telegram connection manager. Clones share the session and update queue.
 pub struct Client(Arc<Inner>);
 impl Client {
-    /// Open a session with eight requests per transfer. `None` keeps state in memory.
+    /// Open a session with 16 requests per transfer. `None` keeps state in memory.
     /// A `.dzsession` file stores unencrypted authorization keys; keep it private.
     pub async fn open(api_id: i32, api_hash: String, path: Option<PathBuf>) -> Result<Self> {
-        Self::open_with_window(api_id, api_hash, path, 8).await
+        Self::open_with_window(api_id, api_hash, path, 16).await
     }
     /// Set the initial request window (1–16) per transfer. Four files may run at once.
     pub async fn open_with_window(
@@ -131,7 +131,7 @@ impl Client {
         path: Option<PathBuf>,
         transfer_window: usize,
     ) -> Result<Self> {
-        Self::open_with_pool(api_id, api_hash, path, transfer_window, 4).await
+        Self::open_with_pool(api_id, api_hash, path, transfer_window, 8).await
     }
     /// Share up to `media_connections` (1–8) media connections per DC.
     /// Set this to one to reuse the primary connection for all requests.
@@ -641,21 +641,22 @@ mod tests {
             .store
             .set_key(2, &crate::crypto::AuthKey::from_bytes([7; 256]), 0)?;
         let mut pool = vec![];
+        let seen = Arc::new(Mutex::new([false; 11]));
         for index in 0..2 {
-            let mut uploaded = 0;
+            let seen = seen.clone();
             pool.push(Arc::new(Link::fixture(move |q| {
                 match kind(&q) {
                     "upload.saveFilePart" => {
-                        let part = index + 2 * uploaded;
-                        assert_eq!(q["file_part"],part);
+                        let part = usize::try_from(num(&q["file_part"])?)?;
+                        if part < 8 {assert_eq!(part%2,index)}
+                        assert!(!std::mem::replace(&mut seen.lock().unwrap()[part],true));
                         assert!(bytes(&q["bytes"])?.iter().all(|&v|v == (part / 2) as u8));
-                        uploaded+=1;
                         Ok(json!({"_":"boolTrue"}))
                     }
                     "upload.getFile" => {
                         let offset = usize::try_from(num(&q["offset"])?)?;
                         assert_eq!((offset/MIB)%2,index);
-                        assert_eq!(uploaded,6-index);
+                        assert!(seen.lock().unwrap().iter().all(|&v|v));
                         Ok(json!({"_":"upload.file","mtime":1,"type":{"_":"storage.fileUnknown"},"bytes":binary(&vec![(offset/MIB) as u8; MIB.min(size-offset)])}))
                     }
                     other => bail!("unexpected request {other}"),

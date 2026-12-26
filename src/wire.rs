@@ -8,6 +8,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
     io::Read,
+    net::{Ipv4Addr, SocketAddrV4},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -130,6 +131,50 @@ fn unpack(body: &[u8]) -> Result<Cow<'_, [u8]>> {
     ensure!(data.len() <= MAX, "oversized gzip response");
     Ok(Cow::Owned(data))
 }
+// Only consume production routes from the authenticated primary connection.
+// CDN and obfuscated-only endpoints need a different transfer protocol.
+fn media_routes(config: &V) -> HashMap<i32, SocketAddrV4> {
+    let mut routes = HashMap::new();
+    if kind(config) != "config" || config["test_mode"] != false {
+        return routes;
+    }
+    for option in list(&config["dc_options"]) {
+        if kind(option) != "dcOption"
+            || option["media_only"] != true
+            || option["cdn"] == true
+            || option["ipv6"] == true
+            || option["tcpo_only"] == true
+            || !option["secret"].is_null()
+        {
+            continue;
+        }
+        let Some(dc @ 1..=5) = option["id"].as_i64() else {
+            continue;
+        };
+        let Some(ip) = option["ip_address"]
+            .as_str()
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        else {
+            continue;
+        };
+        let Some(port @ 1..=65535) = option["port"].as_u64() else {
+            continue;
+        };
+        if ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
+            continue;
+        }
+        routes
+            .entry(dc as i32)
+            .or_insert(SocketAddrV4::new(ip, port as u16));
+    }
+    routes
+}
 impl Connection {
     async fn connect(
         dc: i32,
@@ -139,7 +184,21 @@ impl Connection {
         media: bool,
     ) -> Result<Self> {
         ensure!((1..=5).contains(&dc), "unsupported datacenter");
-        let mut stream = TcpStream::connect((DC[dc as usize - 1], 443)).await?;
+        let route = media
+            .then(|| store.media_routes.lock().unwrap().get(&dc).copied())
+            .flatten();
+        let preferred = if let Some(addr) = route {
+            timeout(Duration::from_secs(3), TcpStream::connect(addr))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let mut stream = match preferred {
+            Some(stream) => stream,
+            None => TcpStream::connect((DC[dc as usize - 1], 443)).await?,
+        };
         stream.set_nodelay(true)?;
         stream.write_all(&[0xee; 4]).await?;
         let mut socket = Socket {
@@ -176,8 +235,11 @@ impl Connection {
             "app_version":env!("CARGO_PKG_VERSION"),"system_lang_code":"en","lang_pack":"","lang_code":"en","query":binary(&config)}),
         )?;
         let request = encode(&json!({"_":"invokeWithLayer","layer":LAYER,"query":binary(&init)}))?;
-        conn.request(&request).await??;
+        let response = conn.request(&request).await??;
         if !media {
+            if let Ok(config) = decode(&response) {
+                *store.media_routes.lock().unwrap() = media_routes(&config);
+            }
             store.set_key(dc, &conn.auth, conn.salt)?;
         }
         Ok(conn)
@@ -506,6 +568,31 @@ impl Link {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_direct_production_media_routes() {
+        let mut cfg = json!({"_":"config","test_mode":false,"dc_options":[]});
+        for extra in [
+            json!({"cdn":true}),
+            json!({"tcpo_only":true}),
+            json!({"ipv6":true}),
+            json!({"secret":"AQ=="}),
+            json!({"media_only":false}),
+            json!({"port":0}),
+            json!({"ip_address":"127.0.0.1"}),
+            json!({"id":6}),
+        ] {
+            let mut opt = json!({"_":"dcOption","media_only":true,"id":4,"ip_address":"149.154.167.90","port":443});
+            opt.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            cfg["dc_options"].as_array_mut().unwrap().push(opt);
+        }
+        assert!(media_routes(&cfg).is_empty());
+        cfg["dc_options"].as_array_mut().unwrap().push(json!({"_":"dcOption","media_only":true,"id":4,"ip_address":"149.154.167.91","port":443}));
+        assert_eq!(media_routes(&cfg)[&4].to_string(), "149.154.167.91:443");
+        cfg["test_mode"] = json!(true);
+        assert!(media_routes(&cfg).is_empty());
+    }
     use super::*;
     use crate::crypto::sha256;
     use tokio::net::TcpListener;

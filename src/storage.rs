@@ -3,7 +3,9 @@ use crate::{Result, tl};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, io::ErrorKind, path::PathBuf, sync::Mutex};
+use std::{
+    collections::HashMap, fs::File, io::ErrorKind, net::SocketAddrV4, path::PathBuf, sync::Mutex,
+};
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
@@ -21,6 +23,7 @@ impl State {
 }
 pub struct Store {
     pub data: Mutex<State>,
+    pub media_routes: Mutex<HashMap<i32, SocketAddrV4>>,
     file: Mutex<Option<(PathBuf, File)>>,
 }
 impl Store {
@@ -67,6 +70,7 @@ impl Store {
         }
         Ok(Self {
             data: Mutex::new(data),
+            media_routes: Mutex::default(),
             file: Mutex::new(file),
         })
     }

@@ -87,12 +87,30 @@ fn flood_wait(e: &anyhow::Error) -> Option<u64> {
         .ok()
         .filter(|n| (1..=30).contains(n))
 }
-async fn uploaded(reply: Reply) -> Result<()> {
-    ensure!(
-        reply.await.context("upload interrupted")?? == 0x997275b5u32.to_le_bytes(),
-        "file part rejected"
-    );
+fn uploaded(reply: Result<Vec<u8>>) -> Result<()> {
+    ensure!(reply? == 0x997275b5u32.to_le_bytes(), "file part rejected");
     Ok(())
+}
+struct Upload {
+    part: usize,
+    attempts: u8,
+    lane: usize,
+    reply: Reply,
+}
+// Refill the first socket that finishes. A slow connection opening or a
+// delayed acknowledgement must not hold back all other uploads.
+async fn completed(pending: &mut VecDeque<Upload>) -> (Upload, Result<()>) {
+    use std::{future::poll_fn, pin::Pin, task::Poll};
+    poll_fn(|cx| {
+        for (index, request) in pending.iter_mut().enumerate() {
+            if let Poll::Ready(reply) = Pin::new(&mut request.reply).poll(cx) {
+                let result = reply.context("upload interrupted").and_then(uploaded);
+                return Poll::Ready((pending.remove(index).unwrap(), result));
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 impl Client {
     /// Upload a file in 512 KiB parts and send it as a document or photo.
@@ -116,6 +134,7 @@ impl Client {
         let mut pending = VecDeque::with_capacity(window);
         let links = self.media_links(self.home(), size as u64, window)?;
         let mut next = 0;
+        let mut available = None;
         let mut retry = VecDeque::new();
         let mut position = 0;
         while next < parts || !retry.is_empty() || !pending.is_empty() {
@@ -136,18 +155,28 @@ impl Client {
                 if !big && attempts == 0 {
                     hash.update(&*data);
                 }
-                let link = &links[part % window.min(links.len())];
-                pending.push_back((part, attempts, link.enqueue(buf).await?));
+                let lane = available.take().unwrap_or(part % window.min(links.len()));
+                let reply = links[lane].enqueue(buf).await?;
+                pending.push_back(Upload {
+                    part,
+                    attempts,
+                    lane,
+                    reply,
+                });
             }
             let mut wait = 0;
             // On a rate limit, finish collecting this burst before resubmitting
             // missing file parts. Never automatically repeat messages.sendMedia.
-            while let Some((part, attempts, reply)) = pending.pop_front() {
-                if let Err(err) = uploaded(reply).await {
-                    let delay = flood_wait(&err).filter(|_| attempts < 3).ok_or(err)?;
+            while !pending.is_empty() {
+                let (request, result) = completed(&mut pending).await;
+                if let Err(err) = result {
+                    let delay = flood_wait(&err)
+                        .filter(|_| request.attempts < 3)
+                        .ok_or(err)?;
                     wait = wait.max(delay);
-                    retry.push_back((part, attempts + 1));
+                    retry.push_back((request.part, request.attempts + 1));
                 } else if wait == 0 {
+                    available = Some(request.lane);
                     break;
                 }
             }
@@ -344,6 +373,31 @@ impl Message {
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+    #[tokio::test]
+    async fn upload_refills_without_waiting_for_earlier_parts() {
+        let (slow, first) = tokio::sync::oneshot::channel();
+        let (fast, second) = tokio::sync::oneshot::channel();
+        let mut pending = VecDeque::from([
+            Upload {
+                part: 0,
+                attempts: 0,
+                lane: 0,
+                reply: first,
+            },
+            Upload {
+                part: 1,
+                attempts: 0,
+                lane: 1,
+                reply: second,
+            },
+        ]);
+        fast.send(Ok(0x997275b5u32.to_le_bytes().to_vec())).unwrap();
+        let (request, result) = completed(&mut pending).await;
+        result.unwrap();
+        assert_eq!((request.part, request.lane), (1, 1));
+        drop(slow);
+        assert!(completed(&mut pending).await.1.is_err());
+    }
     #[test]
     fn rate_limit_backoff_is_bounded() {
         for (error, delay) in [

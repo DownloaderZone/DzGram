@@ -89,9 +89,9 @@ the file again. A unique ID alone cannot be used to send media.
 
 ## Transfer performance
 
-Starting in `3.0.0a7`, large transfers use a shared pool of **four media
+Starting in `3.0.0a8`, large transfers use a shared pool of **eight media
 connections per datacenter** by default. Messaging stays on the primary
-connection. Uploads and known-size downloads use eight parts in flight
+connection. Uploads and known-size downloads use 16 parts in flight
 per file across the pool. Each connection tracks up to 32 outstanding RPCs.
 Uploads use 512 KiB parts. Downloads of at least 1 MiB use 1 MiB parts.
 For Telegram `FLOOD_WAIT` responses of 1–30 seconds, transfers pause, halve
@@ -104,14 +104,14 @@ Four file operations can run concurrently per client; additional files wait.
 Unknown-size downloads use one request at a time to detect the end safely.
 
 ```python
-# Try a wider pool on a high-latency link. Measure before adopting it.
+# The current defaults, shown explicitly:
 app = await Client.open(api_id, api_hash, "bot.dzsession",
                         transfer_window=16, media_connections=8)
-await message.download_media("output.bin", download_window=8)
+await message.download_media("output.bin")
 ```
 
 `media_connections` accepts 1–8 and `transfer_window` accepts 1–16.
-In Rust use `Client::open_with_pool(api_id, hash, path, 8, 4)`. Connections
+In Rust use `Client::open_with_pool(api_id, hash, path, 16, 8)`. Connections
 open on demand, at most two at a time, and close after 30 seconds idle.
 The client uses at most one connection per 4 MiB of file size (rounded up)
 and never more than the request window. Files up to 4 MiB, single-request
@@ -119,14 +119,44 @@ windows and `media_connections=1` use the primary connection.
 Each extra request slot can hold up to 1 MiB per transfer plus transport
 buffers. Reduce the window if Telegram throttles requests.
 
+In `3.0.0a8`, pooled transfers prefer Telegram's direct IPv4 media endpoint
+from the authenticated `help.getConfig` response. If the media TCP connection
+cannot be established within three seconds, DzGram tries the standard
+endpoint. Uploads refill the first available connection as acknowledgements
+arrive. A slow part no longer blocks all the other upload connections.
+
 ### Live Telegram comparison
 
 These transfers used Saved Messages on a Linux server with a DC 4
 user account. Each row represents one run with a matching SHA-256 digest
-and verified deletion. The 12 MiB samples came from the previous tuning
-round (`3.0.0a4`–`3.0.0a5`); larger files used `3.0.0a6`.
-Windows are the initial number of requests in flight; throttling
-can reduce them during a run.
+and verified deletion. Windows are the initial number of requests in
+flight; throttling can reduce them during a run.
+
+#### Python vs Rust, 256 MiB
+
+| Client | Media connection cap | Upload/download window | Upload (MiB/s) | Download (MiB/s) |
+|---|---:|---:|---:|---:|
+| Python 2.3.44 | Default pools | Default workers | 64.84 | 73.03 |
+| Rust 3.0.0a6 | 1 | 8/8 | 14.72 | 5.08 |
+| Rust 3.0.0a7 | 4 | 8/8 | 34.35 | 5.18 |
+| Rust 3.0.0a7 | 8 | 16/16 | 6.92 | 5.28 |
+| Rust 3.0.0a8 | 4 | 8/8 | 74.35 | 123.04 |
+| **Rust 3.0.0a8** | **8** | **16/16** | **112.32** | **159.07** |
+
+At the new defaults, the 256 MiB file took **2.279 s to upload and
+1.609 s to download**. That is 1.73× the upload throughput and 2.18×
+the download throughput of the Python run. An experimental test with 16
+connections and 32 outstanding requests disconnected during upload.
+The released configuration caps remain eight connections and 16 requests.
+
+The Python and single-connection Rust runs used the same server, account
+and RAM-backed temporary storage in succession. Pooled Rust runs followed
+later. All used freshly generated random data. These are individual samples,
+so differences in server load and rate limits can affect the ranking.
+
+#### Earlier single-connection measurements
+
+The 12 MiB samples used `3.0.0a4`–`3.0.0a5`; larger files used `3.0.0a6`.
 
 | Size | Upload window | Download window | Upload (MiB/s) | Download (MiB/s) |
 |---|---:|---:|---:|---:|
@@ -139,10 +169,15 @@ can reduce them during a run.
 | 128 MiB | 1 | 1 | 4.90 | 5.25 |
 | 256 MiB | 1 | 1 | 7.88 | 5.22 |
 | 256 MiB | 8 | 1 | 6.79 | 5.44 |
+| 1 GiB | 4 | 1 | 21.94 | 4.96 |
 
 An earlier 256 MiB upload stopped on transport error `-429` before
 upload retries were implemented. The completed 8/1 run took 37.68 s
 to upload and 47.05 s to download, including any waits.
+The first 1 GiB download exhausted the server's disk quota. The reported
+run used RAM-backed temporary storage and removed the source before download.
+
+#### Reproduction
 
 To reproduce a live run, install DzGram and set `TG_ID` and `TG_HASH`
 privately. Use a dedicated, signed-in **user** session with no other
@@ -156,6 +191,7 @@ An interrupted process can leave a test message in Saved Messages.
 ```sh
 python tools/benchmark_telegram.py test.dzsession --mib 256 --connections 1 --upload 8 --download 1
 python tools/benchmark_telegram.py test.dzsession --mib 256 --connections 4 --upload 8 --download 8
+python tools/benchmark_telegram.py test.dzsession --mib 256 --connections 8 --upload 16 --download 16
 ```
 
 For a comparison with the [Python client at `98d1e80`](https://github.com/DownloaderZone/DzGram/tree/98d1e80),
@@ -174,7 +210,15 @@ The new Rust pool shares connections across uploads and downloads. Both clients
 use WarpCrypto. These tests compare complete clients, including their network
 strategies; they cannot isolate the cost of Python versus Rust.
 
-The upload timer includes sending the document. The download timer includes
+To measure Python import time and installed package size separately,
+pass the Python executables from the two virtual environments:
+
+```sh
+python tools/benchmark_import.py /path/to/legacy/bin/python /path/to/native/bin/python
+```
+
+The benchmark reports wall time, average throughput and process CPU time
+for each direction. The upload timer includes sending the document. The download timer includes
 writing the file and any flood waits. Random data generation, SHA-256 checks
 and message cleanup are outside the timers. Routing, account limits and
 Telegram load vary; repeat runs before choosing settings.

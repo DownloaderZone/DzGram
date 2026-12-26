@@ -254,7 +254,7 @@ struct Client(Arc<dzgram::Client>);
 #[pymethods]
 impl Client {
     #[staticmethod]
-    #[pyo3(signature=(api_id, api_hash, session=None, *, transfer_window=8, media_connections=4))]
+    #[pyo3(signature=(api_id, api_hash, session=None, *, transfer_window=16, media_connections=8))]
     fn open(
         py: Python<'_>,
         api_id: i32,
