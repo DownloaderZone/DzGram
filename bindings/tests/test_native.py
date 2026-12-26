@@ -1,0 +1,59 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+
+from dzgram_rs import Client, FileId, FileUniqueId
+
+
+class NativeTests(unittest.IsolatedAsyncioTestCase):
+    def test_file_ids(self):
+        doc = "BQACAgIAAx0CAAGgr9AAAgmPX7b4UxbjNoFEO_L0I4s6wrXNJA8AAgQAA4GkuUm9FFvIaOhXWR4E"
+        decoded = FileId.decode(doc)
+        self.assertEqual(decoded.encode(), doc)
+        self.assertEqual(decoded.file_type, 5)
+        self.assertEqual(decoded.media_id, 5312458109417947140)
+        self.assertIsInstance(decoded.file_reference, bytes)
+        unique = FileUniqueId.decode("AgADBAADgaS5SQ")
+        self.assertEqual(unique.media_id, decoded.media_id)
+        self.assertEqual(unique.encode(), "AgADBAADgaS5SQ")
+        with self.assertRaises(ValueError):
+            FileId.decode("AA")
+
+    async def test_session_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.dzsession"
+            client = await Client.open(1, "hash", path)
+            with self.assertRaisesRegex(RuntimeError, "in use"):
+                await Client.open(1, "hash", path)
+            await client.close()
+            self.assertTrue(path.is_file())
+            reopened = await Client.open(1, "hash", path)
+            await reopened.close()
+
+    async def test_invalid_session_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for suffix in (".session", ".dzsession"):
+                path = Path(tmp) / ("test" + suffix)
+                path.write_bytes(b"invalid")
+                with self.assertRaises(RuntimeError):
+                    await Client.open(1, "hash", path)
+                self.assertEqual(path.read_bytes(), b"invalid")
+
+    async def test_calls_and_shutdown(self):
+        client = await Client.open(1, "hash")
+        with self.assertRaisesRegex(RuntimeError, "send_code"):
+            await client.sign_in("12345")
+        with self.assertRaises(ValueError):
+            await client.send_message("me", "hi", parse_mode="bad")
+        with self.assertRaisesRegex(RuntimeError, "invalid chat ID"):
+            await client.send_message(0, "hi")
+        with self.assertRaisesRegex(RuntimeError, "aligned"):
+            await client.invoke_raw(b"bad")
+        self.assertEqual(await client.get_dialogs(0), [])
+        self.assertEqual(await client.get_chat_history("me", 0), [])
+        pending = client.next_message()
+        await asyncio.wait_for(client.close(), 5)
+        with self.assertRaises(RuntimeError):
+            await asyncio.wait_for(pending, 5)
+        await client.close()

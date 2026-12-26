@@ -1,0 +1,92 @@
+# DzGram for Rust and Python
+
+The `dzgram` crate runs on Tokio and uses [Grammers](https://docs.rs/grammers-client/0.12.0/)
+for Telegram MTProto. The `dzgram_rs` extension exposes that client through
+PyO3. Neither requires the Python `pyrogram` or `dzgram` packages.
+
+## Rust
+
+Use current stable Rust. On Windows, use the MSVC toolchain with Visual Studio
+C++ Build Tools or the GNU toolchain with MinGW Binutils on `PATH`.
+
+```sh
+cargo test --locked
+cargo run --locked --example bot
+```
+
+The [example](examples/bot.rs) expects `TG_ID`, `TG_HASH`, and `TG_TOKEN` in
+the environment. Set these to your Telegram application ID, API hash, and
+bot token. It replies to `/ping`. For a separate Rust application, depend on
+`dzgram` by local path and use a Tokio runtime. `Client::raw()` gives access
+to the Grammers client, including `invoke` for typed RPCs under
+`dzgram::telegram::tl::functions`. `next_update()` yields all update types.
+
+## Python
+
+With Rust installed, run these commands at the repository root in a virtual
+environment (CPython 3.9+):
+
+```sh
+python -m pip install ./bindings
+python -m unittest discover -s bindings/tests
+```
+
+```python
+import asyncio
+import os
+from dzgram_rs import Client
+
+async def main():
+    app = await Client.open(int(os.environ["TG_ID"]), os.environ["TG_HASH"],
+                            "python-bot.dzsession")
+    try:
+        await app.start_bot(os.environ["TG_TOKEN"])
+        while True:
+            message = await app.next_message()
+            if message.text == "/ping":
+                await message.reply("pong")
+    finally:
+        await app.close()
+
+asyncio.run(main())
+```
+
+For a user account, use a separate session and replace the bot login with:
+
+```python
+from getpass import getpass
+
+if not await app.is_authorized():
+    await app.send_code(input("Phone with country code: "))
+    if not await app.sign_in(getpass("Telegram code: ")):
+        await app.check_password(getpass("Two-step verification password: "))
+```
+
+See the [Python signatures](bindings/dzgram_rs.pyi) for the full binding API.
+Chats accept usernames, `"me"`, `"self"`, or signed Bot API dialog IDs. If
+Telegram needs an access hash for a numeric ID, load dialogs or resolve a
+username first. Text defaults to plain text; `send_message` also accepts
+`parse_mode="html"` or `"markdown"`. `next_message()` consumes updates until
+it finds a new incoming message. Message dates are Unix seconds. Native
+operation errors surface as `RuntimeError`.
+
+`FileId.decode(value)` and `FileUniqueId.decode(value)` read DzGram media
+IDs and `.encode()` serializes them again. `await app.send_cached_media(chat,
+file_id, caption)` reuses a valid photo or document reference without uploading
+the file again. A unique ID alone cannot be used to send media.
+
+## Sessions and compatibility
+
+- Omit the session path for in-memory storage. Persistent sessions use a
+  `.dzsession` file containing **unencrypted authorization keys**. Keep it in
+  a private directory. Only one client may open the file at a time. `close()`
+  saves peer and update state and releases the lock. It does not log out.
+- Use a fresh path. The file format is incompatible with Pyrogram SQLite
+  sessions and session strings.
+- Grammers 0.12 uses Telegram layer 233. `dzgram_rs.LAYER` reports the
+  compiled layer. `invoke_raw` takes a complete serialized TL function and
+  returns raw response bytes; use matching layer definitions.
+- The original Python client includes newer layer 240 features, decorators,
+  filters, plugins, and custom transfer scheduling that have no direct
+  equivalent in this port. Existing Python applications still use the
+  original package when installed from the repository root.

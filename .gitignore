@@ -1,4 +1,7 @@
 # Development
+/target/
+*.dzsession
+*.dzsession.lock
 *.session
 config.ini
 main.py

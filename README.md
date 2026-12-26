@@ -24,6 +24,13 @@
 
 ## DzGram
 
+### Native Rust branch
+
+This branch adds an independent [Rust client and Python bindings](RUST.md).
+Run `cargo test` for the Rust crate or `python -m pip install ./bindings`
+to use `dzgram_rs`. The native API is experimental and has partial feature
+coverage. The original Python package and its instructions follow below.
+
 > Elegant, modern and asynchronous Telegram MTProto API framework in Python for users and bots
 
 ``` python
