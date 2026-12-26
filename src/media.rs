@@ -29,13 +29,13 @@ fn upload_request(id: i64, part: usize, total: usize, big: bool, len: usize) -> 
     out.resize((start + len).next_multiple_of(4), 0);
     (out, start)
 }
-fn download_request(location: &[u8], offset: u64) -> Vec<u8> {
+fn download_request(location: &[u8], offset: u64, limit: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(location.len() + 20);
     out.extend(0xbe5335beu32.to_le_bytes());
     out.extend(0i32.to_le_bytes());
     out.extend(location);
     out.extend(offset.to_le_bytes());
-    out.extend((PART as i32).to_le_bytes());
+    out.extend((limit as i32).to_le_bytes());
     out
 }
 fn payload(response: &[u8]) -> Result<&[u8]> {
@@ -53,12 +53,36 @@ fn payload(response: &[u8]) -> Result<&[u8]> {
     c.int()?; // mtime
     let data = c.blob()?;
     ensure!(
-        data.len() <= PART && c.rest().is_empty(),
+        data.len() <= 2 * PART && c.rest().is_empty(),
         "invalid file part"
     );
     Ok(data)
 }
 type Reply = tokio::sync::oneshot::Receiver<Result<Vec<u8>>>;
+
+// A single burst may produce several FLOOD_WAIT replies. Collect the entire
+// outstanding window before waiting, keeping successful responses in order.
+enum Chunk {
+    Pending(Reply),
+    Ready(Result<Vec<u8>>),
+    Retry,
+}
+impl Chunk {
+    async fn receive(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Pending(reply) => reply.await.context("download interrupted")?,
+            Self::Ready(result) => result,
+            Self::Retry => unreachable!("retry must be submitted before reading"),
+        }
+    }
+}
+fn flood_wait(e: &anyhow::Error) -> Option<u64> {
+    let text = e.to_string();
+    text.strip_prefix("420 FLOOD_WAIT_")?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (1..=30).contains(n))
+}
 async fn uploaded(reply: Reply) -> Result<()> {
     ensure!(
         reply.await.context("upload interrupted")?? == 0x997275b5u32.to_le_bytes(),
@@ -114,9 +138,9 @@ impl Client {
         self.send(peer, InputMessage::new().text(caption).media(media))
             .await
     }
-    async fn first_remote_part(&self, dc: i32, location: &[u8]) -> Result<Vec<u8>> {
+    async fn first_remote_part(&self, dc: i32, location: &[u8], limit: usize) -> Result<Vec<u8>> {
         let link = self.link(dc)?;
-        match link.invoke(download_request(location, 0)).await {
+        match link.invoke(download_request(location, 0, limit)).await {
             Err(e)
                 if dc != self.home() && e.to_string().starts_with("401 AUTH_KEY_UNREGISTERED") =>
             {
@@ -128,7 +152,7 @@ impl Client {
                     &json!({"_":"auth.importAuthorization","id":auth["id"],"bytes":auth["bytes"]}),
                 )
                 .await?;
-                link.invoke(download_request(location, 0)).await
+                link.invoke(download_request(location, 0, limit)).await
             }
             result => result,
         }
@@ -136,6 +160,18 @@ impl Client {
 }
 impl Message {
     pub async fn download_media(&self, path: impl AsRef<Path>) -> Result<bool> {
+        self.download_with_window(path, None).await
+    }
+    /// Override download concurrency independently of uploads for this file.
+    pub async fn download_with_window(
+        &self,
+        path: impl AsRef<Path>,
+        download_window: Option<usize>,
+    ) -> Result<bool> {
+        ensure!(
+            download_window.is_none_or(|n| (1..=16).contains(&n)),
+            "download_window must be between 1 and 16"
+        );
         let Some(media) = self.media() else {
             return Ok(false);
         };
@@ -178,41 +214,84 @@ impl Message {
                 .into_parts();
         let mut file = File::from_std(f);
         // Establish authorization on a secondary DC before queuing more work.
-        let mut first = if dc != self.client.home() {
-            Some(self.client.first_remote_part(dc, &location).await?)
+        let limit = if expected.is_some_and(|size| size >= 2 * PART as u64) {
+            2 * PART
         } else {
-            None
+            PART
         };
-        let mut next = if first.is_some() { PART as u64 } else { 0 };
-        let window = if expected.is_some() { window } else { 1 };
+        let mut next = 0;
+        let mut window = if expected.is_some() {
+            download_window.unwrap_or(window)
+        } else {
+            1
+        };
         let mut pending = VecDeque::with_capacity(window);
+        if dc != self.client.home() {
+            pending.push_back(Chunk::Ready(
+                self.client.first_remote_part(dc, &location, limit).await,
+            ));
+            next = limit as u64;
+        }
+        let mut attempts = 0;
         let mut written = 0u64;
         while expected != Some(written) {
-            while pending.len() + usize::from(first.is_some()) < window
+            if matches!(pending.front(), Some(Chunk::Retry)) {
+                pending[0] = Chunk::Pending(
+                    link.enqueue(download_request(&location, written, limit))
+                        .await?,
+                );
+            }
+            while pending.len() < window
                 && expected.is_none_or(|n| next < n)
+                && !matches!(pending.front(), Some(Chunk::Ready(Err(_))))
             {
-                pending.push_back(link.enqueue(download_request(&location, next)).await?);
-                next += PART as u64;
+                pending.push_back(Chunk::Pending(
+                    link.enqueue(download_request(&location, next, limit))
+                        .await?,
+                ));
+                next += limit as u64;
             }
             // Correlation happens in the transport. Consume receivers in file order.
-            let response = match first.take() {
-                Some(r) => r,
-                None => pending
-                    .pop_front()
-                    .context("missing file part")?
-                    .await
-                    .context("download interrupted")??,
+            let response = match pending
+                .pop_front()
+                .context("missing file part")?
+                .receive()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let Some(mut wait) = flood_wait(&e).filter(|_| attempts < 3) else {
+                        return Err(e);
+                    };
+                    for slot in &mut pending {
+                        let old = std::mem::replace(slot, Chunk::Retry);
+                        if matches!(old, Chunk::Retry) {
+                            continue;
+                        }
+                        match old.receive().await {
+                            Ok(data) => *slot = Chunk::Ready(Ok(data)),
+                            Err(err) => wait = wait.max(flood_wait(&err).ok_or(err)?),
+                        }
+                    }
+                    pending.push_front(Chunk::Retry);
+                    attempts += 1;
+                    window = (window / 2).max(1);
+                    self.client.wait_for_download(wait).await?;
+                    continue;
+                }
             };
+            attempts = 0;
             let chunk = payload(&response)?;
+            ensure!(chunk.len() <= limit, "oversized download");
             if let Some(size) = expected {
                 ensure!(
-                    chunk.len() as u64 == (size - written).min(PART as u64),
+                    chunk.len() as u64 == (size - written).min(limit as u64),
                     "incomplete download"
                 );
             }
             file.write_all(chunk).await?;
             written += chunk.len() as u64;
-            if chunk.len() < PART {
+            if chunk.len() < limit {
                 break;
             }
         }
@@ -254,7 +333,7 @@ mod tests {
         let location = json!({"_":"inputDocumentFileLocation","id":1,"access_hash":2,"file_reference":"AA==","thumb_size":""});
         let query = json!({"_":"upload.getFile","location":location,"offset":PART,"limit":PART});
         assert_eq!(
-            download_request(&encode(&location)?, PART as u64),
+            download_request(&encode(&location)?, PART as u64, PART),
             encode(&query)?
         );
         Ok(())

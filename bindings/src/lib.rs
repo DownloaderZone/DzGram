@@ -226,9 +226,17 @@ impl Message {
         let message = self.0.clone();
         run(py, async move { message.delete().await })
     }
-    fn download_media<'a>(&self, py: Python<'a>, path: PathBuf) -> Awaitable<'a> {
+    #[pyo3(signature=(path, *, download_window=None))]
+    fn download_media<'a>(
+        &self,
+        py: Python<'a>,
+        path: PathBuf,
+        download_window: Option<usize>,
+    ) -> Awaitable<'a> {
         let message = self.0.clone();
-        run(py, async move { message.download_media(path).await })
+        run(py, async move {
+            message.download_with_window(path, download_window).await
+        })
     }
     fn pin<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let message = self.0.clone();

@@ -118,7 +118,7 @@ impl Client {
     pub async fn open(api_id: i32, api_hash: String, path: Option<PathBuf>) -> Result<Self> {
         Self::open_with_window(api_id, api_hash, path, 8).await
     }
-    /// Number of concurrent 512 KiB requests per transfer. Four files may run at once.
+    /// Concurrent requests per transfer. Four files may run at once.
     pub async fn open_with_window(
         api_id: i32,
         api_hash: String,
@@ -164,6 +164,13 @@ impl Client {
     }
     pub(crate) fn home(&self) -> i32 {
         self.0.store.data.lock().unwrap().home
+    }
+    pub(crate) async fn wait_for_download(&self, seconds: u64) -> Result<()> {
+        let mut stop = self.0.stop.subscribe();
+        tokio::select! {
+            _=stop.wait_for(|closed|*closed)=>bail!("client closed"),
+            _=tokio::time::sleep(std::time::Duration::from_secs(seconds))=>Ok(())
+        }
     }
     pub(crate) fn me(&self) -> Option<PeerId> {
         self.0.store.data.lock().unwrap().me.map(PeerId)
@@ -554,6 +561,35 @@ impl Client {
 mod tests {
     use super::*;
     use crate::InputMessage;
+    #[tokio::test]
+    async fn download_retries_only_throttled_offsets() -> Result<()> {
+        let client = Client::open_with_window(1, "test".into(), None, 3).await?;
+        let part = 1024 * 1024;
+        let mut sequence = [0, part, 2 * part, 0, 2 * part].into_iter();
+        let mut count = 0;
+        let link = Link::fixture(move |q| {
+            assert_eq!(q["limit"], part);
+            assert_eq!(q["offset"], sequence.next().unwrap());
+            count += 1;
+            if matches!(count, 1 | 3) {
+                bail!("420 FLOOD_WAIT_1")
+            }
+            let size = if count == 5 { 1 } else { part };
+            Ok(
+                json!({"_":"upload.file","type":{"_":"storage.fileUnknown"},"mtime":0,"bytes":binary(&vec![count;size])}),
+            )
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        client.0.tx.try_send(Ok(json!({"_":"updateNewMessage","message":{"_":"message","id":1,"peer_id":{"_":"peerUser","user_id":9},
+            "media":{"_":"messageMediaDocument","document":{"_":"document","id":4,"access_hash":23,"file_reference":"","size":2*part+1,"dc_id":2}}}}))).unwrap();
+        let msg = client.next_message().await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.bin");
+        assert!(msg.download_media(&path).await?);
+        let data = std::fs::read(path)?;
+        assert_eq!((data[0], data[part], data[2 * part]), (4, 2, 5));
+        client.close().await
+    }
     #[tokio::test]
     async fn download_orders_replies_and_preserves_destination_on_failure() -> Result<()> {
         let client = Client::open_with_window(1, "test".into(), None, 2).await?;

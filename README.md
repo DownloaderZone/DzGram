@@ -87,17 +87,22 @@ the file again. A unique ID alone cannot be used to send media.
 ## Transfer performance
 
 The Rust transport tracks up to 32 outstanding requests per datacenter.
-Uploads and known-size downloads use eight 512 KiB parts in flight by default.
+Uploads and known-size downloads use eight parts in flight by default.
+Uploads use 512 KiB parts. Downloads of at least 1 MiB use 1 MiB parts.
+For Telegram `FLOOD_WAIT` responses of 1–30 seconds, downloads pause, halve
+the window and retry only missing parts, up to three retries per offset.
 Four file operations can run concurrently per client; additional files wait.
 Unknown-size downloads use one request at a time to detect the end safely.
 
 ```python
 app = await Client.open(api_id, api_hash, "bot.dzsession", transfer_window=8)
+# Optional: for a link that gets throttled on concurrent downloads.
+await message.download_media("output.bin", download_window=1)
 ```
 
 `transfer_window` accepts 1–16. In Rust use `Client::open_with_window`.
 Start with 8, lower it for memory-constrained hosts, or try 16 on a
-high-latency link. Each extra slot can hold another 512 KiB of file data
+high-latency link. Each extra slot can hold up to 1 MiB of file data
 per transfer, plus transport buffers. The window does not bypass Telegram limits.
 
 To compare local binary encoding and encrypted loopback throughput:
