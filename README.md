@@ -210,18 +210,32 @@ The new Rust pool shares connections across uploads and downloads. Both clients
 use WarpCrypto. These tests compare complete clients, including their network
 strategies; they cannot isolate the cost of Python versus Rust.
 
+The benchmark reports wall time, average throughput and process CPU time
+for each direction. The upload timer includes sending the document.
+The download timer includes writing the file and any flood waits. Random
+data generation, SHA-256 checks and message cleanup are outside the timers.
+Routing, account limits and Telegram load vary; repeat runs before choosing settings.
+
+### Python startup and memory
+
+| Windows, CPython 3.14.0 | Python 2.3.44 | Rust 3.0.0a8 |
+|---|---:|---:|
+| Median `from dzgram import Client` | 3,801.96 ms | 18.76 ms |
+| Median process working set after import | 86.92 MiB | 13.20 MiB |
+| Installed DzGram files | 14.66 MiB | 9.37 MiB |
+
+Import time excludes interpreter startup. Each median covers seven fresh
+isolated processes per version, alternating order. A separate Windows
+`GetProcessMemoryInfo` probe measured the whole Python process immediately
+after import, before opening a client. Memory during transfers will differ.
+Package sizes exclude dependencies and bytecode caches.
+
 To measure Python import time and installed package size separately,
 pass the Python executables from the two virtual environments:
 
 ```sh
 python tools/benchmark_import.py /path/to/legacy/bin/python /path/to/native/bin/python
 ```
-
-The benchmark reports wall time, average throughput and process CPU time
-for each direction. The upload timer includes sending the document. The download timer includes
-writing the file and any flood waits. Random data generation, SHA-256 checks
-and message cleanup are outside the timers. Routing, account limits and
-Telegram load vary; repeat runs before choosing settings.
 
 ### Local large-file comparison
 
