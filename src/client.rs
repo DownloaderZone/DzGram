@@ -90,6 +90,7 @@ impl Peer {
 }
 enum Login {
     Idle,
+    Qr(tokio::time::Instant),
     Code(String, String),
     Password,
 }
@@ -488,6 +489,83 @@ impl Client {
         );
         *state = Login::Idle;
         Ok(user)
+    }
+    async fn export_qr(&self) -> Result<V> {
+        self.login_rpc(json!({"_":"auth.exportLoginToken","api_id":self.0.api,"api_hash":self.0.hash,"except_ids":[]})).await
+    }
+    /// Return a private Telegram QR URL and its Unix expiry. Render locally;
+    /// never log the URL. Call `wait_qr_login` before starting update consumers.
+    pub async fn qr_login(&self) -> Result<(String, i64)> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut state = self.0.login.lock().await;
+        ensure!(
+            matches!(*state, Login::Idle)
+                || matches!(*state,Login::Qr(end) if end<=tokio::time::Instant::now()),
+            "login already pending"
+        );
+        ensure!(!self.is_authorized().await?, "already signed in");
+        let r = self.export_qr().await?;
+        ensure!(kind(&r) == "auth.loginToken", "unexpected QR challenge");
+        let token = bytes(&r["token"])?;
+        ensure!(!token.is_empty() && token.len() <= 1024, "invalid QR token");
+        let expires = num(&r["expires"])?;
+        let end = std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires.try_into()?);
+        let ttl = end
+            .duration_since(std::time::SystemTime::now())
+            .context("expired QR token; check system clock")?;
+        *state = Login::Qr(tokio::time::Instant::now() + ttl);
+        Ok((
+            format!("tg://login?token={}", URL_SAFE_NO_PAD.encode(token)),
+            expires,
+        ))
+    }
+    /// Wait for QR approval. Some(true) means authorized, Some(false) requires
+    /// `check_password`, and None means the QR expired. Consumes login updates.
+    pub async fn wait_qr_login(&self) -> Result<Option<bool>> {
+        let mut state = self.0.login.lock().await;
+        let Login::Qr(deadline) = *state else {
+            bail!("call qr_login first")
+        };
+        loop {
+            match tokio::time::timeout_at(deadline, self.next_update()).await {
+                Err(_) => {
+                    *state = Login::Idle;
+                    return Ok(None);
+                }
+                Ok(Err(e)) => return Err(e),
+                Ok(Ok(v)) if kind(&v) == "updateLoginToken" => break,
+                _ => continue,
+            }
+        }
+        *state = Login::Idle;
+        let mut result = self.export_qr().await;
+        if let Ok(r) = &result
+            && kind(r) == "auth.loginTokenMigrateTo"
+        {
+            let dc = i32::try_from(num(&r["dc_id"])?)?;
+            ensure!((1..=5).contains(&dc), "invalid QR datacenter");
+            ensure!(
+                (1..=1024).contains(&bytes(&r["token"])?.len()),
+                "invalid migration token"
+            );
+            self.0.store.data.lock().unwrap().home = dc;
+            self.0.store.save(false)?;
+            result = self
+                .invoke(&json!({"_":"auth.importLoginToken","token":r["token"]}))
+                .await;
+        }
+        match result {
+            Ok(r) if kind(&r) == "auth.loginTokenSuccess" => {
+                self.authorized(&r["authorization"])?;
+                Ok(Some(true))
+            }
+            Err(e) if e.to_string() == "401 SESSION_PASSWORD_NEEDED" => {
+                *state = Login::Password;
+                Ok(Some(false))
+            }
+            Err(e) => Err(e),
+            _ => bail!("QR login not confirmed"),
+        }
     }
     pub async fn send_code(&self, phone: &str) -> Result<()> {
         self.send_code_info(phone).await.map(|_| ())
@@ -890,6 +968,71 @@ mod tests {
         assert_eq!(std::fs::read(path)?, b"original");
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
         client.close().await
+    }
+    #[tokio::test]
+    async fn qr_login_migration_and_password() -> Result<()> {
+        for mode in 0..3 {
+            let app = Client::open(1, "hash".into(), None).await?;
+            let expires = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs()
+                + 30;
+            let mut issued = false;
+            let home = Link::fixture(move |q| match kind(&q) {
+                "updates.getState" => bail!("401 AUTH_KEY_UNREGISTERED"),
+                "auth.exportLoginToken" if !issued => {
+                    issued = true;
+                    Ok(json!({"_":"auth.loginToken","expires":expires,"token":binary(&[251,255])}))
+                }
+                "auth.exportLoginToken" if mode == 0 => Ok(
+                    json!({"_":"auth.loginTokenSuccess","authorization":{"_":"auth.authorization","user":{"_":"user","id":12}}}),
+                ),
+                "auth.exportLoginToken" => {
+                    Ok(json!({"_":"auth.loginTokenMigrateTo","dc_id":4,"token":binary(b"import")}))
+                }
+                _ => bail!("unexpected login request"),
+            });
+            let target = Link::fixture(move |q| {
+                assert_eq!(kind(&q), "auth.importLoginToken");
+                assert_eq!(bytes(&q["token"])?, b"import");
+                if mode == 2 {
+                    bail!("401 SESSION_PASSWORD_NEEDED")
+                }
+                Ok(
+                    json!({"_":"auth.loginTokenSuccess","authorization":{"_":"auth.authorization","user":{"_":"user","id":12}}}),
+                )
+            });
+            app.0
+                .links
+                .lock()
+                .unwrap()
+                .extend([(2, Arc::new(home)), (4, Arc::new(target))]);
+            assert_eq!(
+                app.qr_login().await?,
+                ("tg://login?token=-_8".into(), expires as i64)
+            );
+            app.0.tx.try_send(Ok(
+                json!({"_":"updateShort","update":{"_":"updateLoginToken"}}),
+            ))?;
+            assert_eq!(app.wait_qr_login().await?, Some(mode != 2));
+            assert_eq!(app.home(), if mode == 0 { 2 } else { 4 });
+            assert_eq!(app.me(), (mode != 2).then_some(PeerId(12)));
+            assert_eq!(
+                matches!(*app.0.login.lock().await, Login::Password),
+                mode == 2
+            );
+            app.close().await?;
+        }
+        Ok(())
+    }
+    #[tokio::test(start_paused = true)]
+    async fn qr_expiry() -> Result<()> {
+        let app = Client::open(1, "test".into(), None).await?;
+        *app.0.login.lock().await =
+            Login::Qr(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+        assert_eq!(app.wait_qr_login().await?, None);
+        assert!(app.wait_qr_login().await.is_err());
+        app.close().await
     }
     #[tokio::test]
     async fn phone_login_handles_invalid_code_and_password_challenge() -> Result<()> {

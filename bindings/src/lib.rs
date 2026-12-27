@@ -296,6 +296,14 @@ impl Client {
             async move { Ok(User::from(c.start_bot(&token).await?)) },
         )
     }
+    fn qr_login<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.qr_login().await })
+    }
+    fn wait_qr_login<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.wait_qr_login().await })
+    }
     fn send_code<'a>(&self, py: Python<'a>, phone: String) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move { c.send_code(&phone).await })

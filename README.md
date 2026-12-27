@@ -75,6 +75,26 @@ if not await app.is_authorized():
         await app.check_password(getpass("Two-step verification password: "))
 ```
 
+For QR login on a fresh session, install the optional `qrcode` package.
+Run this before starting the update consumer, in a private terminal without
+logging or screen sharing. Scan from Telegram → Settings → Devices → Link
+Desktop Device. The scan authorizes the machine running DzGram.
+
+```python
+from getpass import getpass
+import qrcode
+
+url, expires = await app.qr_login()  # expires is a Unix timestamp
+qr = qrcode.QRCode()
+qr.add_data(url)
+qr.print_ascii()
+status = await app.wait_qr_login()
+if status is None:
+    raise TimeoutError("QR expired; request a fresh code")
+if status is False:
+    await app.check_password(getpass("Two-step verification password: "))
+```
+
 See the [generated Python API](docs/python.md) for signatures and defaults.
 Chats accept usernames, `"me"`, `"self"`, or signed Bot API dialog IDs. If
 Telegram needs an access hash for a numeric ID, load dialogs or resolve a

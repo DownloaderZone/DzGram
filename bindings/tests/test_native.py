@@ -103,6 +103,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_calls_and_shutdown(self):
         client = await Client.open(1, "hash")
+        with self.assertRaisesRegex(RuntimeError, "qr_login"):
+            await client.wait_qr_login()
         with self.assertRaisesRegex(RuntimeError, "send_code"):
             await client.sign_in("12345")
         with self.assertRaises(ValueError):
