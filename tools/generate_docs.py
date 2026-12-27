@@ -1,6 +1,7 @@
 """Generate the Python reference without installing the native extension."""
 import argparse
 import ast
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -8,7 +9,9 @@ OUTPUT = ROOT / "docs/python.md"
 GUIDES = {
     "Client": "Open with `await Client.open(...)`. Use a separate session per account. "
               "`await app.flush_session()` saves update positions while keeping the file locked. "
-              "Call `await app.close()` in `finally` to save state and release the lock. "
+              "Use `async with await Client.open(...) as app:` or call `await app.close()` in `finally` "
+              "to save state and release the lock. Only pass trusted requests to `invoke_raw`; "
+              "they execute with your account’s permissions. "
               "`NativeClient` is an alias for `Client`.",
     "Message": "Returned by send and history methods and `next_message()`. Dates are Unix seconds. "
                "`download_media` returns `False` for unsupported media. Successful downloads "
@@ -22,6 +25,13 @@ GUIDES = {
 
 
 def render():
+    package = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.M)[1]
+    rust = re.sub(r"a(\d+)$", r"-alpha.\1", package)
+    for path in ("Cargo.toml", "bindings/Cargo.toml"):
+        if f'version = "{rust}"' not in (ROOT / path).read_text().splitlines():
+            raise ValueError(f"Check {path}: expected version {rust}")
+    if f'__version__ = "{package}"' not in (ROOT / "dzgram/__init__.py").read_text().splitlines():
+        raise ValueError("Python package versions disagree")
     source = (ROOT / "dzgram/_native.pyi").read_text(encoding="utf-8")
     nodes = ast.parse(source).body
     classes = {node.name: node for node in nodes if isinstance(node, ast.ClassDef)}

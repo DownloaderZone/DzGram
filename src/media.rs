@@ -77,13 +77,18 @@ impl Chunk {
         }
     }
 }
-fn flood_wait(e: &anyhow::Error) -> Option<u64> {
-    let text = e.to_string();
+pub(crate) fn flood_wait(e: &anyhow::Error) -> Option<u64> {
     // Transport-level rate limits carry no retry interval.
-    if text == "Telegram transport error -429" {
+    if matches!(
+        e.downcast_ref::<crate::TelegramError>(),
+        Some(crate::TelegramError::Transport(-429))
+    ) {
         return Some(30);
     }
-    text.strip_prefix("420 FLOOD_WAIT_")?
+    let (420, text) = crate::wire::rpc(e)? else {
+        return None;
+    };
+    text.strip_prefix("FLOOD_WAIT_")?
         .parse::<u64>()
         .ok()
         .filter(|n| (1..=30).contains(n))
@@ -212,7 +217,8 @@ impl Client {
         let link = self.link(dc)?;
         match link.invoke(download_request(location, 0, limit, cdn)).await {
             Err(e)
-                if dc != self.home() && e.to_string().starts_with("401 AUTH_KEY_UNREGISTERED") =>
+                if dc != self.home()
+                    && crate::wire::rpc(&e) == Some((401, "AUTH_KEY_UNREGISTERED")) =>
             {
                 let auth = self
                     .invoke(&json!({"_":"auth.exportAuthorization","dc_id":dc}))
@@ -305,6 +311,10 @@ impl Message {
         };
         let mut next = 0;
         let mut cdn = expected.is_some();
+        #[cfg(all(test, target_os = "linux"))]
+        if crate::staging::ORIGIN_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+            cdn = false;
+        }
         let mut window = if expected.is_some() {
             download_window.unwrap_or(window)
         } else {
@@ -392,11 +402,16 @@ impl Message {
                     r=crate::cdn::download(&self.client,dc,decode(&response)?,written,size,&mut file)=>r,
                 };
                 match result {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        #[cfg(all(test, target_os = "linux"))]
+                        crate::staging::VERIFIED
+                            .fetch_add(size - written, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
                     Err(err)
                         if matches!(
-                            err.to_string().as_str(),
-                            "400 FILE_TOKEN_INVALID" | "400 REQUEST_TOKEN_INVALID"
+                            crate::wire::rpc(&err),
+                            Some((400, "FILE_TOKEN_INVALID" | "REQUEST_TOKEN_INVALID"))
                         ) =>
                     {
                         file.seek(SeekFrom::Start(written)).await?;
@@ -463,17 +478,22 @@ mod tests {
     }
     #[test]
     fn rate_limit_backoff_is_bounded() {
+        use crate::TelegramError::{Rpc, Transport};
         for (error, delay) in [
-            ("Telegram transport error -429", Some(30)),
-            ("420 FLOOD_WAIT_1", Some(1)),
-            ("420 FLOOD_WAIT_30", Some(30)),
-            ("420 FLOOD_WAIT_31", None),
-            ("420 FLOOD_WAIT_0", None),
-            ("Telegram transport error -404", None),
-            ("Telegram RPC timeout", None),
+            (Transport(-429), Some(30)),
+            (Rpc(420, "FLOOD_WAIT_1".into()), Some(1)),
+            (Rpc(420, "FLOOD_WAIT_30".into()), Some(30)),
+            (Rpc(420, "FLOOD_WAIT_31".into()), None),
+            (Rpc(420, "FLOOD_WAIT_0".into()), None),
+            (Transport(-404), None),
+            (Rpc(400, "FLOOD_WAIT_1".into()), None),
         ] {
             assert_eq!(flood_wait(&anyhow::anyhow!(error)), delay);
         }
+        assert_eq!(
+            part_delay(&anyhow::anyhow!("Telegram disconnected"), 0),
+            None
+        );
     }
     fn dynamic(data: &[u8], big: bool) -> Result<Vec<u8>> {
         encode(

@@ -20,6 +20,38 @@ use tokio::{
 };
 
 const MAX: usize = 16 * 1024 * 1024;
+/// Downcast a client error to inspect Telegram's response without parsing display text.
+#[derive(Clone, Debug)]
+pub enum TelegramError {
+    Rpc(i32, String),
+    Transport(i32),
+    Disconnected,
+    Timeout(&'static str),
+}
+impl std::error::Error for TelegramError {}
+impl std::fmt::Display for TelegramError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rpc(code, text) => write!(
+                f,
+                "{code} {}",
+                text.chars()
+                    .take(256)
+                    .flat_map(char::escape_default)
+                    .collect::<String>()
+            ),
+            Self::Transport(code) => write!(f, "Telegram transport error {code}"),
+            Self::Disconnected => f.write_str("Telegram disconnected"),
+            Self::Timeout(stage) => write!(f, "Telegram {stage} timeout"),
+        }
+    }
+}
+pub(crate) fn rpc(error: &anyhow::Error) -> Option<(i32, &str)> {
+    match error.downcast_ref::<TelegramError>() {
+        Some(TelegramError::Rpc(code, text)) => Some((*code, text)),
+        _ => None,
+    }
+}
 // Only callers that can safely repeat their operation use this classification.
 pub(crate) fn transient(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
@@ -35,19 +67,17 @@ pub(crate) fn transient(error: &anyhow::Error) -> bool {
                 | ErrorKind::NotConnected
         );
     }
-    matches!(
-        error.to_string().as_str(),
-        "Telegram disconnected"
-            | "Telegram RPC timeout"
-            | "Telegram connection timed out"
-            | "Telegram write timeout"
-            | "Telegram connect timeout"
-            | "Telegram heartbeat timeout"
-    )
+    error.is::<tokio::time::error::Elapsed>()
+        || matches!(
+            error.downcast_ref::<TelegramError>(),
+            Some(TelegramError::Disconnected | TelegramError::Timeout(_))
+        )
 }
 fn copy_failure(error: &anyhow::Error) -> anyhow::Error {
     if transient(error) {
-        anyhow::anyhow!("Telegram disconnected")
+        TelegramError::Disconnected.into()
+    } else if let Some(e) = error.downcast_ref::<TelegramError>() {
+        e.clone().into()
     } else {
         anyhow::anyhow!("{error}")
     }
@@ -103,10 +133,9 @@ impl Socket {
                     self.buffer.advance(4);
                     let frame = self.buffer.split_to(len);
                     if len == 4 {
-                        bail!(
-                            "Telegram transport error {}",
-                            i32::from_le_bytes(frame[..].try_into()?)
-                        )
+                        bail!(TelegramError::Transport(i32::from_le_bytes(
+                            frame[..].try_into()?
+                        )))
                     }
                     return Ok(frame);
                 }
@@ -118,7 +147,7 @@ impl Socket {
             };
             self.buffer.reserve(target - self.buffer.len());
             let n = self.stream.read_buf(&mut self.buffer).await?;
-            ensure!(n > 0, "Telegram disconnected");
+            ensure!(n > 0, TelegramError::Disconnected);
         }
     }
     pub async fn plain(&mut self, query: V) -> Result<V> {
@@ -353,6 +382,8 @@ impl Connection {
             body,
         );
         self.socket.send(&packet).await?;
+        #[cfg(all(test, target_os = "linux"))]
+        crate::staging::interrupt(&self.socket.stream, body)?;
         Ok(id)
     }
     fn process(
@@ -400,7 +431,10 @@ impl Connection {
                 if r.int()? as u32 == 0x2144ca19 {
                     let code = r.int()?;
                     let text = r.string()?;
-                    events.push(Event::Reply(request, Err(anyhow::anyhow!("{code} {text}"))));
+                    events.push(Event::Reply(
+                        request,
+                        Err(TelegramError::Rpc(code, text).into()),
+                    ));
                 } else {
                     events.push(Event::Reply(request, Ok(data.into_owned())));
                 }
@@ -484,19 +518,17 @@ impl Connection {
         loop {
             let now = Instant::now();
             let heartbeat = last_received + Duration::from_secs(75);
-            ensure!(now < heartbeat, "Telegram heartbeat timeout");
+            ensure!(now < heartbeat, TelegramError::Timeout("heartbeat"));
             // A cancelled or timed-out caller must not reset other active RPCs.
             pending.retain(|_, call| !call.reply.is_closed());
             let mut timed_out = false;
             for (_, call) in pending.extract_if(|_, p| p.deadline <= now) {
                 timed_out = true;
-                let _ = call
-                    .reply
-                    .send(Err(anyhow::anyhow!("Telegram RPC timeout")));
+                let _ = call.reply.send(Err(TelegramError::Timeout("RPC").into()));
             }
             ensure!(
                 !timed_out || !pending.is_empty(),
-                "Telegram connection timed out"
+                TelegramError::Timeout("connection")
             );
             let deadline = pending.values().map(|p| p.deadline).min();
             let wake = deadline
@@ -546,7 +578,7 @@ impl Connection {
         }
         match timeout_at(call.deadline, self.send(&call.body, true))
             .await
-            .context("Telegram write timeout")
+            .context(TelegramError::Timeout("write"))
             .and_then(|r| r)
         {
             Ok(id) => {
@@ -637,7 +669,7 @@ impl Link {
                         Connection::connect(dc, api, &store, updates.clone(), media),
                     )
                     .await
-                    .context("Telegram connect timeout")
+                    .context(TelegramError::Timeout("connect"))
                     .and_then(|r| r);
                     drop(permit);
                     let mut conn = match connected {

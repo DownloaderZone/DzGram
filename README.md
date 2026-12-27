@@ -96,6 +96,20 @@ if status is False:
 ```
 
 See the [generated Python API](docs/python.md) for signatures and defaults.
+For a migration inventory, run `python tools/legacy_coverage.py` in a clone
+with the legacy `dev` commit `98d1e80` available. The tool checks public
+method names on the old mixins. Version 3 is a partial port: for example,
+`search_messages` returns an awaited list, `send_document` and `send_photo`
+accept local paths, and `download_media` requires an explicit destination.
+Check argument names and return types when migrating.
+
+```python
+async with await Client.open(api_id, api_hash, "user.dzsession") as app:
+    if await app.is_authorized():
+        matches = await app.search_messages("me", "invoice", limit=10)
+        print([message.id for message in matches])
+```
+
 Chats accept usernames, `"me"`, `"self"`, or signed Bot API dialog IDs. If
 Telegram needs an access hash for a numeric ID, load dialogs or resolve a
 username first. Text defaults to plain text; `send_message` also accepts

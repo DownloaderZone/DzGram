@@ -115,7 +115,38 @@ by QR on the server. After the reader closed and reopened, it received
 the missed post before the live post. The message IDs matched channel
 history. The writer verified deletion of all three posts, and Telegram
 confirmed logout of the temporary reader. This run covered a clean
-restart; abrupt network loss remains a separate test.
+restart. A separate Linux staging run closed the upload and download TCP
+sockets immediately after submitting part 12 of a 32 MiB + 37 byte Saved
+Messages transfer. Both operations recovered, the SHA-256 matched and
+deletion was verified. This did not simulate a server-wide outage.
+
+For the two opt-in Linux tests below, privately set `DZ_STAGING_SESSION`
+to a dedicated existing user `.dzsession` path, `DZ_EXPECT_USER` to its
+numeric user ID and `TG_ID` to the application ID. Run one at a time.
+The first sends and deletes one temporary file in Saved Messages. The
+second reads up to 36 public documents (512 MiB total plus one direct
+comparison) from Telegram announcement channels. It passes only if a CDN
+redirect was verified and a second download from the origin has the same
+SHA-256. Telegram controls redirect eligibility.
+
+```sh
+cargo test --release --locked --lib staging::live_interruption -- --ignored --exact --nocapture
+cargo test --release --locked --lib staging::live_cdn -- --ignored --exact --nocapture
+```
+
+### Security review follow-up
+
+Structured client requests and `invoke_raw` are limited to 1 MiB. Only
+allow trusted application code to construct them. Treat Telegram RPC
+messages and peer metadata as untrusted when logging. Rust callers can
+downcast errors to `TelegramError` to inspect codes. Authentication keys
+in memory and selected secret buffers are wiped on drop. Copies in Python
+strings, serialized values and OS caches can still remain.
+
+`num-prime` 0.7.0 currently depends on `lru` 0.16.4. RustSec reports
+RUSTSEC-2026-0253 for `LruCache::pop`. The upstream dependency constraint
+excludes the patched 0.18.2 version. Keep this warning visible in CI and
+resolve it before stable. No advisory is suppressed.
 
 ### Package release
 

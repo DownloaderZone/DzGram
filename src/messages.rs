@@ -219,6 +219,130 @@ fn new_messages(v: &V) -> impl Iterator<Item = &V> {
         .map(|u| &u["message"])
 }
 impl Client {
+    /// Number of dialogs reported by Telegram, including pinned dialogs.
+    pub async fn get_dialogs_count(&self) -> Result<usize> {
+        let result=self.invoke(&json!({"_":"messages.getDialogs","offset_peer":{"_":"inputPeerEmpty"},"offset_date":0,"offset_id":0,"limit":1,"hash":0})).await?;
+        count(&result, "dialogs")
+    }
+    pub async fn get_chat_history_count(&self, chat: &str) -> Result<usize> {
+        let peer = self.resolve_peer(chat).await?.input();
+        let result = self.invoke(&history_query(peer, None, 0, 1)).await?;
+        count(&result, "messages")
+    }
+    pub async fn search_messages_count(&self, chat: &str, query: &str) -> Result<usize> {
+        let peer = self.resolve_peer(chat).await?.input();
+        let result = self.invoke(&history_query(peer, Some(query), 0, 1)).await?;
+        count(&result, "messages")
+    }
+    pub async fn read_chat_history(&self, chat: &str, max_id: i32) -> Result<bool> {
+        ensure!(max_id >= 0, "negative message ID");
+        let peer = self.resolve_peer(chat).await?;
+        let query = if peer.id.0 < -CHANNEL {
+            json!({"_":"channels.readHistory","channel":peer.channel(),"max_id":max_id})
+        } else {
+            json!({"_":"messages.readHistory","peer":peer.input(),"max_id":max_id})
+        };
+        let r = self.invoke(&query).await?;
+        Ok(r == true || kind(&r) == "messages.affectedMessages")
+    }
+    pub async fn mark_chat_unread(&self, chat: &str) -> Result<bool> {
+        let peer = self.resolve_peer(chat).await?;
+        Ok(self.invoke(&json!({"_":"messages.markDialogUnread","peer":{"_":"inputDialogPeer","peer":peer.input()},"unread":true})).await?==true)
+    }
+    pub async fn edit_message_text(&self, chat: &str, id: i32, text: &str) -> Result<Message> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?;
+        let r = self
+            .invoke(&json!({"_":"messages.editMessage","peer":peer.input(),"id":id,"message":text}))
+            .await?;
+        list(&r["updates"])
+            .iter()
+            .chain(r.get("update"))
+            .filter(|u| {
+                matches!(kind(u), "updateEditMessage" | "updateEditChannelMessage")
+                    && u["message"]["id"] == id
+            })
+            .find_map(|u| Message::parse(self, &u["message"]))
+            .context("missing edited message")
+    }
+    pub async fn pin_chat_message(&self, chat: &str, id: i32, silent: bool) -> Result<()> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?;
+        self.invoke(&json!({"_":"messages.updatePinnedMessage","peer":peer.input(),"id":id,"silent":silent})).await?;
+        Ok(())
+    }
+    pub async fn unpin_chat_message(&self, chat: &str, id: i32) -> Result<()> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?;
+        self.invoke(
+            &json!({"_":"messages.updatePinnedMessage","peer":peer.input(),"id":id,"unpin":true}),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn send_reaction(
+        &self,
+        chat: &str,
+        id: i32,
+        emoji: Option<&str>,
+        big: bool,
+    ) -> Result<bool> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?;
+        let reaction = emoji
+            .filter(|s| !s.is_empty())
+            .map(|s| json!([{"_":"reactionEmoji","emoticon":s}]));
+        let result=self.invoke(&json!({"_":"messages.sendReaction","peer":peer.input(),"msg_id":id,"reaction":reaction,"big":big})).await?;
+        Ok(kind(&result).starts_with("update"))
+    }
+    pub async fn send_dice(&self, chat: &str, emoji: &str) -> Result<Message> {
+        ensure!(
+            matches!(emoji, "🎲" | "🎯" | "🏀" | "⚽" | "⚽️" | "🎳" | "🎰"),
+            "unsupported dice emoji"
+        );
+        self.send_message(
+            chat,
+            InputMessage::new().media(json!({"_":"inputMediaDice","emoticon":emoji})),
+        )
+        .await
+    }
+    pub async fn send_contact(
+        &self,
+        chat: &str,
+        phone: &str,
+        first: &str,
+        last: &str,
+        vcard: &str,
+    ) -> Result<Message> {
+        ensure!(
+            !phone.is_empty() && !first.is_empty(),
+            "phone number and first name required"
+        );
+        self.send_message(chat,InputMessage::new().media(json!({"_":"inputMediaContact","phone_number":phone,"first_name":first,"last_name":last,"vcard":vcard}))).await
+    }
+    pub async fn send_location(
+        &self,
+        chat: &str,
+        latitude: f64,
+        longitude: f64,
+    ) -> Result<Message> {
+        self.send_message(
+            chat,
+            InputMessage::new()
+                .media(json!({"_":"inputMediaGeoPoint","geo_point":geo(latitude,longitude)?})),
+        )
+        .await
+    }
+    pub async fn send_venue(
+        &self,
+        chat: &str,
+        latitude: f64,
+        longitude: f64,
+        title: &str,
+        address: &str,
+    ) -> Result<Message> {
+        self.send_message(chat,InputMessage::new().media(json!({"_":"inputMediaVenue","geo_point":geo(latitude,longitude)?,"title":title,"address":address,"provider":"","venue_id":"","venue_type":""}))).await
+    }
     pub async fn next_message(&self) -> Result<Message> {
         loop {
             let mut u = self.next_update().await?;
@@ -282,6 +406,22 @@ impl Client {
             .context("missing sent message")
     }
     pub async fn history(&self, chat: &str, limit: usize) -> Result<Vec<Message>> {
+        self.page_messages(chat, None, limit).await
+    }
+    pub async fn search_messages(
+        &self,
+        chat: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        self.page_messages(chat, Some(query), limit).await
+    }
+    async fn page_messages(
+        &self,
+        chat: &str,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
         let mut out = vec![];
         if limit == 0 {
             return Ok(out);
@@ -289,13 +429,20 @@ impl Client {
         let peer = self.resolve_peer(chat).await?.input();
         let mut offset = 0;
         while out.len() < limit {
-            let mut r=self.invoke(&json!({"_":"messages.getHistory","peer":peer,"offset_id":offset,"offset_date":0,"add_offset":0,"limit":(limit-out.len()).min(100),"max_id":0,"min_id":0,"hash":0})).await?;
+            let mut r = self
+                .invoke(&history_query(
+                    peer.clone(),
+                    query,
+                    offset,
+                    (limit - out.len()).min(100),
+                ))
+                .await?;
             let V::Array(items) = r["messages"].take() else {
                 break;
             };
             let Some(last) = items.last() else { break };
             let next = num(&last["id"])?;
-            if next == offset {
+            if next <= 0 || (offset != 0 && next >= offset) {
                 break;
             }
             offset = next;
@@ -353,10 +500,41 @@ impl Client {
         ids: &[i32],
         from: PeerRef,
     ) -> Result<Vec<Option<Message>>> {
+        self.forward_batch(to, ids, from, false).await
+    }
+    pub async fn copy_message(&self, chat: &str, from_chat: &str, id: i32) -> Result<Message> {
+        self.single_forward(chat, from_chat, id, true).await
+    }
+    pub async fn forward_message(&self, chat: &str, from_chat: &str, id: i32) -> Result<Message> {
+        self.single_forward(chat, from_chat, id, false).await
+    }
+    async fn single_forward(
+        &self,
+        chat: &str,
+        from_chat: &str,
+        id: i32,
+        copy: bool,
+    ) -> Result<Message> {
+        ensure!(id > 0, "invalid message ID");
+        let to = self.resolve_peer(chat).await?;
+        let from = self.resolve_peer(from_chat).await?;
+        self.forward_batch(to, &[id], from, copy)
+            .await?
+            .pop()
+            .flatten()
+            .context("missing forwarded message")
+    }
+    async fn forward_batch(
+        &self,
+        to: PeerRef,
+        ids: &[i32],
+        from: PeerRef,
+        copy: bool,
+    ) -> Result<Vec<Option<Message>>> {
         let mut out = vec![];
         for chunk in ids.chunks(100) {
             let random: Vec<_> = chunk.iter().map(|_| random_id()).collect();
-            let r=self.invoke(&json!({"_":"messages.forwardMessages","from_peer":from.input(),"to_peer":to.input(),"id":chunk,"random_id":random})).await?;
+            let r=self.invoke(&json!({"_":"messages.forwardMessages","from_peer":from.input(),"to_peer":to.input(),"id":chunk,"random_id":random,"drop_author":copy})).await?;
             for id in random {
                 let sent = list(&r["updates"])
                     .iter()
@@ -386,4 +564,28 @@ impl Client {
         }
         Ok(count)
     }
+}
+fn geo(latitude: f64, longitude: f64) -> Result<V> {
+    ensure!(
+        (-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude),
+        "invalid coordinates"
+    );
+    Ok(json!({"_":"inputGeoPoint","lat":latitude,"long":longitude}))
+}
+fn count(result: &V, field: &str) -> Result<usize> {
+    if let Some(n) = result.get("count") {
+        return Ok(usize::try_from(num(n)?)?);
+    }
+    Ok(result[field].as_array().context("missing count")?.len())
+}
+fn history_query(peer: V, query: Option<&str>, offset: i64, limit: usize) -> V {
+    let mut request = json!({"_":"messages.getHistory","peer":peer,"offset_id":offset,"offset_date":0,"add_offset":0,"limit":limit,"max_id":0,"min_id":0,"hash":0});
+    if let Some(q) = query {
+        request["_"] = json!("messages.search");
+        request["q"] = json!(q);
+        request["filter"] = json!({"_":"inputMessagesFilterEmpty"});
+        request["min_date"] = json!(0);
+        request["max_date"] = json!(0);
+    }
+    request
 }

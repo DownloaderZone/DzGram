@@ -149,10 +149,10 @@ pub fn exchange(g: i32, p: &[u8], ga: &[u8]) -> Result<(AuthKey, [u8; 256])> {
     let remote = public(ga)?;
     check_dh(&remote)?;
     let params = MontyParams::new(PRIME.to_odd().unwrap());
-    let secret = U2048::from_be_slice(&random_array::<256>());
-    let local = MontyForm::new(&generator, &params).pow(&secret).retrieve();
+    let secret = Zeroizing::new(U2048::from_be_slice(&random_array::<256>()));
+    let local = MontyForm::new(&generator, &params).pow(&*secret).retrieve();
     check_dh(&local)?;
-    let key = MontyForm::new(&remote, &params).pow(&secret).retrieve();
+    let key = Zeroizing::new(MontyForm::new(&remote, &params).pow(&*secret).retrieve());
     Ok((
         AuthKey::from_bytes(key.to_be_bytes().into()),
         local.to_be_bytes().into(),
@@ -183,11 +183,12 @@ pub mod srp {
     }
     /// Telegram's SRP-6a variant: https://core.telegram.org/api/srp
     pub(super) fn prove(params: &Params<'_>, password: &[u8], a: U2048) -> Result<Answer> {
+        let a = Zeroizing::new(a);
         let generator = group(params.g, params.p)?;
         let server = public(params.g_b)?;
         let modulus = MontyParams::new(PRIME.to_odd().unwrap());
         let g = MontyForm::new(&generator, &modulus);
-        let local = g.pow(&a).retrieve();
+        let local = g.pow(&*a).retrieve();
         check_dh(&local)?;
         let g_a: [u8; 256] = local.to_be_bytes().into();
         let b = server.to_be_bytes();
@@ -198,21 +199,23 @@ pub mod srp {
         let second = Zeroizing::new(sha256(&[s2, &*first, s2]));
         let mut derived = Zeroizing::new([0; 64]);
         pbkdf2::pbkdf2_hmac::<Sha512>(&*second, s1, 100_000, &mut *derived);
-        let x = U256::from_be_slice(&sha256(&[s2, &*derived, s2]));
+        let x = Zeroizing::new(U256::from_be_slice(&sha256(&[s2, &*derived, s2])));
         let padded_g = generator.to_be_bytes();
         let k: U2048 = U256::from_be_slice(&sha256(&[params.p, &padded_g])).resize();
-        let base = MontyForm::new(&server, &modulus) - MontyForm::new(&k, &modulus) * g.pow(&x);
+        let base = MontyForm::new(&server, &modulus) - MontyForm::new(&k, &modulus) * g.pow(&*x);
         check_dh(&base.retrieve())?;
         let wide_u: U4096 = u.resize();
-        let exponent: U4096 = wide_u.wrapping_mul(&x).wrapping_add(&a.resize());
-        let shared = base.pow(&exponent).retrieve().to_be_bytes();
+        let exponent = Zeroizing::new(wide_u.wrapping_mul(&*x).wrapping_add(&a.resize()));
+        let shared = Zeroizing::new(<[u8; 256]>::from(
+            base.pow(&*exponent).retrieve().to_be_bytes(),
+        ));
         let m1 = sha256(&[
             &xor(sha256(&[params.p]), sha256(&[&padded_g])),
             &sha256(&[s1]),
             &sha256(&[s2]),
             &g_a,
             &b,
-            &sha256(&[&shared]),
+            &sha256(&[&*shared]),
         ]);
         Ok(Answer { g_a, m1 })
     }
@@ -241,6 +244,15 @@ mod tests {
     fn session_key_compatibility() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("fixture.dzsession");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+        }
         let fixture = serde_json::json!({"version":1,"home":2,"keys":{"2":[tl::binary(&[42;256]),17]},"peers":{},"me":null,"updates":null});
         std::fs::write(&path, serde_json::to_vec(&fixture)?)?;
         let store = Store::open(Some(path.clone()))?;

@@ -187,23 +187,42 @@ pub fn decode(data: &[u8]) -> Result<V> {
     Ok(value)
 }
 pub fn encode(value: &V) -> Result<Vec<u8>> {
+    encode_bounded(value, 16 << 20)
+}
+pub(crate) fn request(value: &V) -> Result<Vec<u8>> {
+    encode_bounded(value, 1 << 20)
+}
+fn encode_bounded(value: &V, limit: usize) -> Result<Vec<u8>> {
     let mut out = vec![];
-    write(&mut out, "", value)?;
+    write(&mut out, "", value, limit, 0)?;
     Ok(out)
 }
-fn write(out: &mut Vec<u8>, ty: &str, v: &V) -> Result<()> {
+fn write(out: &mut Vec<u8>, ty: &str, v: &V, limit: usize, depth: usize) -> Result<()> {
+    ensure!(depth < 64, "TL nesting limit");
+    let remaining = limit.checked_sub(out.len()).context("TL size limit")?;
+    if matches!(ty, "bytes" | "int128" | "int256" | "!X") {
+        ensure!(
+            v.as_str().context("missing binary value")?.len() <= remaining.div_ceil(3) * 4,
+            "oversized binary input"
+        );
+    }
     match ty {
         "int" => out.extend(i32::try_from(num(v)?)?.to_le_bytes()),
         "long" => out.extend(num(v)?.to_le_bytes()),
         "double" => out.extend(v.as_f64().context("expected double")?.to_le_bytes()),
         "string" | "bytes" => {
+            let decoded;
             let data = if ty == "bytes" {
-                bytes(v)?
+                decoded = bytes(v)?;
+                &decoded[..]
             } else {
-                v.as_str().context("expected string")?.as_bytes().to_vec()
+                v.as_str().context("expected string")?.as_bytes()
             };
-            ensure!(data.len() < 1 << 24, "oversized TL field");
-            out.extend(pack(&data))
+            ensure!(
+                data.len() < 1 << 24 && data.len() <= remaining,
+                "oversized TL field"
+            );
+            out.extend(pack(data))
         }
         "int128" | "int256" | "!X" => {
             let data = bytes(v)?;
@@ -224,10 +243,11 @@ fn write(out: &mut Vec<u8>, ty: &str, v: &V) -> Result<()> {
         "true" => {}
         s if s.starts_with("Vector<") => {
             let items = v.as_array().context("expected vector")?;
+            ensure!(items.len() <= 100_000, "invalid vector length");
             out.extend(VECTOR.to_le_bytes());
             out.extend(i32::try_from(items.len())?.to_le_bytes());
             for item in items {
-                write(out, &s[7..s.len() - 1], item)?;
+                write(out, &s[7..s.len() - 1], item, limit, depth + 1)?;
             }
         }
         _ => {
@@ -256,10 +276,23 @@ fn write(out: &mut Vec<u8>, ty: &str, v: &V) -> Result<()> {
                 {
                     continue;
                 }
-                write(out, f.kind, &v[f.name])
+                write(out, f.kind, &v[f.name], limit, depth + 1)
                     .with_context(|| format!("{}.{}", def.name, f.name))?;
             }
         }
     }
+    ensure!(out.len() <= limit, "TL size limit");
     Ok(())
+}
+
+#[test]
+fn request_limits() {
+    let big = json!({"_":"auth.importLoginToken","token":binary(&vec![0;1<<20])});
+    assert!(request(&big).is_err());
+    assert!(encode(&big).is_ok());
+    let mut nested = json!({"_":"inputPeerSelf"});
+    for _ in 0..67 {
+        nested = json!({"_":"inputDialogPeer","peer":nested});
+    }
+    assert!(request(&nested).is_err());
 }

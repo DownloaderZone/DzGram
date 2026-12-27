@@ -87,11 +87,14 @@ impl Peer {
     pub fn is_bot(&self) -> bool {
         self.1["bot"] == true
     }
+    pub fn is_premium(&self) -> bool {
+        self.1["premium"] == true
+    }
 }
 enum Login {
     Idle,
     Qr(tokio::time::Instant),
-    Code(String, String),
+    Code(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>),
     Password,
 }
 pub type Update = V;
@@ -105,7 +108,7 @@ pub(crate) struct Inbox {
 }
 struct Inner {
     api: i32,
-    hash: String,
+    hash: zeroize::Zeroizing<String>,
     store: Arc<Store>,
     links: Mutex<HashMap<i32, Arc<Link>>>,
     media: Mutex<HashMap<i32, Vec<Arc<Link>>>>,
@@ -161,7 +164,7 @@ impl Client {
         let (tx, rx) = mpsc::channel(1024);
         Ok(Self(Arc::new(Inner {
             api: api_id,
-            hash: api_hash,
+            hash: zeroize::Zeroizing::new(api_hash),
             store,
             transfers: Semaphore::new(4),
             transfer_window,
@@ -287,7 +290,8 @@ impl Client {
         self.link(self.home())?.invoke(request.to_vec()).await
     }
     pub(crate) async fn rpc_at(&self, dc: i32, query: &V) -> Result<V> {
-        let response = decode(&self.link(dc)?.invoke(encode(query)?).await?)?;
+        let body = crate::tl::request(query)?;
+        let response = decode(&self.link(dc)?.invoke(body).await?)?;
         self.remember(&response);
         Ok(response)
     }
@@ -383,6 +387,120 @@ impl Client {
     pub async fn get_me(&self) -> Result<User> {
         self.get_chat(self.peer_ref(PeerId(0))).await
     }
+    async fn input_user(&self, user: &str) -> Result<V> {
+        let peer = self.resolve_peer(user).await?;
+        ensure!(peer.id.0 >= 0, "expected a user");
+        Ok(if peer.id.0 == 0 {
+            json!({"_":"inputUserSelf"})
+        } else {
+            json!({"_":"inputUser","user_id":peer.id.0,"access_hash":peer.hash})
+        })
+    }
+    fn peers(values: &V) -> Result<Vec<Peer>> {
+        values
+            .as_array()
+            .context("expected peers")?
+            .iter()
+            .map(|v| {
+                let id = PeerId::parse(v).context("invalid peer")?;
+                Ok(Peer(id, v.clone()))
+            })
+            .collect()
+    }
+    pub async fn get_users(&self, users: &[String]) -> Result<Vec<User>> {
+        let mut result = Vec::new();
+        for chunk in users.chunks(200) {
+            let mut inputs = Vec::with_capacity(chunk.len());
+            for user in chunk {
+                inputs.push(self.input_user(user).await?)
+            }
+            let r = self
+                .invoke(&json!({"_":"users.getUsers","id":inputs}))
+                .await?;
+            result.extend(Self::peers(&r)?);
+        }
+        Ok(result)
+    }
+    pub async fn get_contacts(&self) -> Result<Vec<User>> {
+        let r = self
+            .invoke(&json!({"_":"contacts.getContacts","hash":0}))
+            .await?;
+        Self::peers(&r["users"])
+    }
+    pub async fn get_contacts_count(&self) -> Result<usize> {
+        let r = self
+            .invoke(&json!({"_":"contacts.getContacts","hash":0}))
+            .await?;
+        Ok(r["contacts"].as_array().context("missing contacts")?.len())
+    }
+    pub async fn get_common_chats(&self, user: &str) -> Result<Vec<Peer>> {
+        let input = self.input_user(user).await?;
+        let mut result = Vec::new();
+        let mut offset = 0;
+        loop {
+            let r=self.invoke(&json!({"_":"messages.getCommonChats","user_id":input,"max_id":offset,"limit":100})).await?;
+            let page = Self::peers(&r["chats"])?;
+            let Some(last) = page.last() else { break };
+            let next = last.id().bare_id_unchecked();
+            ensure!(
+                offset == 0 || next < offset,
+                "non-progressing common chat page"
+            );
+            offset = next;
+            let len = page.len();
+            result.extend(page);
+            if len < 100 || kind(&r) == "messages.chats" {
+                break;
+            }
+        }
+        Ok(result)
+    }
+    pub async fn update_status(&self, offline: bool) -> Result<bool> {
+        Ok(self
+            .invoke(&json!({"_":"account.updateStatus","offline":offline}))
+            .await?
+            == true)
+    }
+    pub async fn check_username(&self, username: &str) -> Result<bool> {
+        Ok(self
+            .invoke(
+                &json!({"_":"account.checkUsername","username":username.trim_start_matches('@')}),
+            )
+            .await?
+            == true)
+    }
+    pub async fn set_username(&self, username: &str) -> Result<bool> {
+        let r = self
+            .invoke(
+                &json!({"_":"account.updateUsername","username":username.trim_start_matches('@')}),
+            )
+            .await?;
+        self.remember(&json!({"user":r}));
+        Ok(kind(&r) == "user")
+    }
+    pub async fn update_profile(
+        &self,
+        first: Option<&str>,
+        last: Option<&str>,
+        bio: Option<&str>,
+    ) -> Result<bool> {
+        ensure!(
+            first.is_some() || last.is_some() || bio.is_some(),
+            "no profile fields supplied"
+        );
+        let r=self.invoke(&json!({"_":"account.updateProfile","first_name":first,"last_name":last,"about":bio})).await?;
+        self.remember(&json!({"user":r}));
+        Ok(kind(&r) == "user")
+    }
+    pub async fn set_blocked(&self, user: &str, blocked: bool) -> Result<bool> {
+        let peer = self.resolve_peer(user).await?;
+        ensure!(peer.id.0 > 0, "expected a user");
+        Ok(self.invoke(&json!({"_":if blocked{"contacts.block"}else{"contacts.unblock"},"id":peer.input()})).await?==true)
+    }
+    pub async fn get_password_hint(&self) -> Result<Option<String>> {
+        let r = self.invoke(&json!({"_":"account.getPassword"})).await?;
+        Ok(r["hint"].as_str().map(str::to_owned))
+    }
     pub async fn get_dialogs(&self, limit: usize) -> Result<Vec<Peer>> {
         let mut result = vec![];
         let mut offset = json!({"_":"inputPeerEmpty"});
@@ -436,15 +554,15 @@ impl Client {
                     .get_or_insert(state);
                 Ok(true)
             }
-            Err(e) if e.to_string().starts_with("401 AUTH_KEY_UNREGISTERED") => Ok(false),
+            Err(e) if crate::wire::rpc(&e) == Some((401, "AUTH_KEY_UNREGISTERED")) => Ok(false),
             Err(e) => Err(e),
         }
     }
     async fn login_rpc(&self, query: V) -> Result<V> {
         for _ in 0..3 {
             match self.invoke(&query).await {
-                Err(e) if e.to_string().starts_with("303 ") => {
-                    let msg = e.to_string();
+                Err(e) if matches!(crate::wire::rpc(&e), Some((303, _))) => {
+                    let (_, msg) = crate::wire::rpc(&e).unwrap();
                     let dc = msg
                         .rsplit_once("_MIGRATE_")
                         .and_then(|(_, dc)| dc.parse().ok())
@@ -559,7 +677,7 @@ impl Client {
                 self.authorized(&r["authorization"])?;
                 Ok(Some(true))
             }
-            Err(e) if e.to_string() == "401 SESSION_PASSWORD_NEEDED" => {
+            Err(e) if crate::wire::rpc(&e) == Some((401, "SESSION_PASSWORD_NEEDED")) => {
                 *state = Login::Password;
                 Ok(Some(false))
             }
@@ -587,11 +705,13 @@ impl Client {
             kind(&r)
         );
         *state = Login::Code(
-            phone.to_owned(),
-            r["phone_code_hash"]
-                .as_str()
-                .context("missing login challenge")?
-                .into(),
+            zeroize::Zeroizing::new(phone.to_owned()),
+            zeroize::Zeroizing::new(
+                r["phone_code_hash"]
+                    .as_str()
+                    .context("missing login challenge")?
+                    .into(),
+            ),
         );
         Ok((
             kind(&r["type"]).to_owned(),
@@ -607,7 +727,7 @@ impl Client {
         };
         match self.login_rpc(json!({"_":"auth.signIn","phone_number":phone,"phone_code_hash":hash,"phone_code":code})).await{
             Ok(r)=>{self.authorized(&r)?;*state=Login::Idle;Ok(true)}
-            Err(e) if e.to_string().ends_with("SESSION_PASSWORD_NEEDED")=>{*state=Login::Password;Ok(false)}
+            Err(e) if crate::wire::rpc(&e)==Some((401,"SESSION_PASSWORD_NEEDED"))=>{*state=Login::Password;Ok(false)}
             Err(e)=>Err(e)
         }
     }
@@ -765,8 +885,8 @@ impl Client {
         let diff = match result {
             Err(error)
                 if matches!(
-                    error.to_string().as_str(),
-                    "400 CHANNEL_PRIVATE" | "400 CHANNEL_INVALID" | "403 CHANNEL_PRIVATE"
+                    crate::wire::rpc(&error),
+                    Some((400, "CHANNEL_PRIVATE" | "CHANNEL_INVALID") | (403, "CHANNEL_PRIVATE"))
                 ) =>
             {
                 inbox.pending.pop_front();
@@ -912,6 +1032,104 @@ impl Client {
 mod tests {
     use super::*;
     use crate::InputMessage;
+    use crate::TelegramError::{Disconnected, Rpc, Transport};
+    #[tokio::test]
+    async fn account_methods_use_expected_peers_and_fields() -> Result<()> {
+        let app = Client::open(1, "hash".into(), None).await?;
+        let link = Link::fixture(|q| {
+            let user = json!({"_":"user","id":8,"premium":true,"first_name":"Test"});
+            Ok(match kind(&q) {
+                "contacts.getContacts" => {
+                    json!({"_":"contacts.contacts","contacts":[{"_":"contact","user_id":8,"mutual":true}],"saved_count":2,"users":[user]})
+                }
+                "messages.getCommonChats" => {
+                    assert_eq!(q["user_id"]["user_id"], 8);
+                    json!({"_":"messages.chats","chats":[{"_":"chatEmpty","id":10}]})
+                }
+                "account.updateProfile" => {
+                    assert_eq!(q["about"], "");
+                    assert!(q["last_name"].is_null());
+                    user
+                }
+                "account.updateUsername" => user,
+                "account.checkUsername" | "account.updateStatus" => json!({"_":"boolTrue"}),
+                "contacts.block" | "contacts.unblock" => {
+                    assert_eq!(q["id"]["user_id"], 8);
+                    json!({"_":"boolTrue"})
+                }
+                other => bail!("unexpected {other}"),
+            })
+        });
+        app.0.links.lock().unwrap().insert(2, Arc::new(link));
+        assert!(app.get_contacts().await?[0].is_premium());
+        assert_eq!(app.get_contacts_count().await?, 1);
+        assert_eq!(app.get_common_chats("8").await?[0].id(), PeerId(-10));
+        assert!(app.update_profile(Some("Test"), None, Some("")).await?);
+        assert!(app.check_username("example").await?);
+        assert!(app.set_username("example").await?);
+        assert!(app.update_status(false).await?);
+        for blocked in [true, false] {
+            assert!(app.set_blocked("8", blocked).await?)
+        }
+        app.close().await
+    }
+    #[tokio::test]
+    async fn messaging_helpers_route_and_decode() -> Result<()> {
+        let app = Client::open(1, "hash".into(), None).await?;
+        let link = Link::fixture(|q| {
+            let message = json!({"_":"message","id":5,"date":1,"peer_id":{"_":"peerUser","user_id":3},"message":"hello"});
+            Ok(match kind(&q) {
+                "messages.search" | "messages.getHistory" => {
+                    if kind(&q) == "messages.search" {
+                        assert_eq!(q["q"], "hello");
+                    }
+                    json!({"_":"messages.messagesSlice","count":17,"topics":[],"messages":[message],"chats":[],"users":[]})
+                }
+                "messages.getDialogs" => {
+                    json!({"_":"messages.dialogsSlice","count":9,"dialogs":[],"messages":[],"chats":[],"users":[]})
+                }
+                "messages.readHistory" => {
+                    json!({"_":"messages.affectedMessages","pts":1,"pts_count":1})
+                }
+                "channels.readHistory" | "messages.markDialogUnread" => json!({"_":"boolTrue"}),
+                "messages.editMessage" => {
+                    json!({"_":"updateShort","date":1,"update":{"_":"updateEditMessage","message":message,"pts":1,"pts_count":1}})
+                }
+                "messages.sendReaction" | "messages.updatePinnedMessage" => {
+                    json!({"_":"updatesTooLong"})
+                }
+                "messages.sendMedia" => {
+                    json!({"_":"updateShortSentMessage","id":5,"date":1,"pts":1,"pts_count":1})
+                }
+                "messages.forwardMessages" => {
+                    json!({"_":"updates","date":1,"seq":1,"users":[],"chats":[],"updates":[{"_":"updateMessageID","id":5,"random_id":q["random_id"][0]},{"_":"updateNewMessage","message":message,"pts":1,"pts_count":1}]})
+                }
+                other => bail!("unexpected {other}"),
+            })
+        });
+        app.0.links.lock().unwrap().insert(2, Arc::new(link));
+        assert_eq!(app.get_dialogs_count().await?, 9);
+        assert_eq!(app.get_chat_history_count("3").await?, 17);
+        assert_eq!(app.search_messages_count("3", "hello").await?, 17);
+        assert_eq!(
+            app.search_messages("3", "hello", 1).await?[0].text(),
+            "hello"
+        );
+        assert!(app.read_chat_history("3", 0).await?);
+        assert!(app.read_chat_history("-1000000000001", 5).await?);
+        assert!(app.mark_chat_unread("3").await?);
+        assert_eq!(app.edit_message_text("3", 5, "hello").await?.id(), 5);
+        app.pin_chat_message("3", 5, true).await?;
+        app.unpin_chat_message("3", 5).await?;
+        assert!(app.send_reaction("3", 5, Some("👍"), false).await?);
+        assert_eq!(app.send_dice("3", "🎲").await?.id(), 5);
+        assert_eq!(app.send_location("3", 0., 0.).await?.id(), 5);
+        assert_eq!(app.send_venue("3", 0., 0., "A", "B").await?.id(), 5);
+        assert_eq!(app.send_contact("3", "123", "test", "", "").await?.id(), 5);
+        assert_eq!(app.forward_message("3", "4", 1).await?.id(), 5);
+        assert_eq!(app.copy_message("3", "4", 1).await?.id(), 5);
+        app.close().await
+    }
     #[tokio::test]
     async fn concurrent_close_stops_workers_before_reopen() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -979,7 +1197,7 @@ mod tests {
                 + 30;
             let mut issued = false;
             let home = Link::fixture(move |q| match kind(&q) {
-                "updates.getState" => bail!("401 AUTH_KEY_UNREGISTERED"),
+                "updates.getState" => bail!(Rpc(401, "AUTH_KEY_UNREGISTERED".into())),
                 "auth.exportLoginToken" if !issued => {
                     issued = true;
                     Ok(json!({"_":"auth.loginToken","expires":expires,"token":binary(&[251,255])}))
@@ -996,7 +1214,7 @@ mod tests {
                 assert_eq!(kind(&q), "auth.importLoginToken");
                 assert_eq!(bytes(&q["token"])?, b"import");
                 if mode == 2 {
-                    bail!("401 SESSION_PASSWORD_NEEDED")
+                    bail!(Rpc(401, "SESSION_PASSWORD_NEEDED".into()))
                 }
                 Ok(
                     json!({"_":"auth.loginTokenSuccess","authorization":{"_":"auth.authorization","user":{"_":"user","id":12}}}),
@@ -1039,7 +1257,7 @@ mod tests {
         for two_step in [true, false] {
             let client = Client::open(1, "test".into(), None).await?;
             let link = Link::fixture(move |q| match kind(&q) {
-                "updates.getState" => bail!("401 AUTH_KEY_UNREGISTERED"),
+                "updates.getState" => bail!(Rpc(401, "AUTH_KEY_UNREGISTERED".into())),
                 "auth.sendCode" => Ok(
                     json!({"_":"auth.sentCode","type":{"_":"auth.sentCodeTypeApp","length":5},"phone_code_hash":"fixture","next_type":{"_":"auth.codeTypeSms"},"timeout":60}),
                 ),
@@ -1049,7 +1267,7 @@ mod tests {
                         bail!("400 PHONE_CODE_INVALID")
                     }
                     if two_step {
-                        bail!("401 SESSION_PASSWORD_NEEDED")
+                        bail!(Rpc(401, "SESSION_PASSWORD_NEEDED".into()))
                     }
                     Ok(
                         json!({"_":"auth.authorization","user":{"_":"user","id":12,"self":true,"first_name":"Test"}}),
@@ -1131,12 +1349,12 @@ mod tests {
                     Ok(json!({"_":"boolTrue"}))
                 } else {
                     first = Some(q);
-                    bail!("Telegram disconnected")
+                    bail!(Disconnected)
                 }
             }
             "messages.sendMedia" => {
                 sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                bail!("Telegram disconnected")
+                bail!(Disconnected)
             }
             other => bail!("unexpected {other}"),
         });
@@ -1246,7 +1464,7 @@ mod tests {
         let link = Link::fixture(move |_| {
             calls += 1;
             if calls <= 3 {
-                bail!("Telegram disconnected")
+                bail!(Disconnected)
             }
             if calls == 4 {
                 return Ok(json!({"_":"boolTrue"}));
@@ -1354,9 +1572,7 @@ mod tests {
                 .await?
                 .context("upload not submitted")?;
         assert_eq!(kind(&decode(&request)?), "upload.saveFilePart");
-        reply
-            .send(Err(anyhow::anyhow!("Telegram transport error -429")))
-            .unwrap();
+        reply.send(Err(Transport(-429).into())).unwrap();
         tokio::task::yield_now().await;
         client.close().await?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), task).await??;
@@ -1382,7 +1598,7 @@ mod tests {
                     assert_eq!(q["file_part"], part);
                     assert_eq!(bytes(&q["bytes"])?, data.chunks(524288).nth(part).unwrap());
                     if matches!(index, 0 | 2) {
-                        bail!("420 FLOOD_WAIT_1")
+                        bail!(Rpc(420, "FLOOD_WAIT_1".into()))
                     }
                     json!({"_":"boolTrue"})
                 }
@@ -1502,7 +1718,7 @@ mod tests {
             assert_eq!(q["offset"], sequence.next().unwrap());
             count += 1;
             if matches!(count, 1 | 3) {
-                bail!("420 FLOOD_WAIT_1")
+                bail!(Rpc(420, "FLOOD_WAIT_1".into()))
             }
             let size = if count == 5 { 1 } else { part };
             Ok(
@@ -1571,8 +1787,8 @@ mod tests {
         let path = dir.path().join("test.dzsession");
         let client = Client::open(1, "hash".into(), Some(path.clone())).await?;
         let initial = Link::fixture(|q| match kind(&q) {
-            "updates.getState" => bail!("401 AUTH_KEY_UNREGISTERED"),
-            "auth.importBotAuthorization" => bail!("303 USER_MIGRATE_4"),
+            "updates.getState" => bail!(Rpc(401, "AUTH_KEY_UNREGISTERED".into())),
+            "auth.importBotAuthorization" => bail!(Rpc(303, "USER_MIGRATE_4".into())),
             _ => bail!("unexpected call"),
         });
         let home = Link::fixture(|q| match kind(&q) {

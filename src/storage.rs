@@ -1,9 +1,11 @@
 use crate::crypto::AuthKey;
-use crate::{Result, tl};
+use crate::{PeerId, Result, tl};
 use anyhow::{Context, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
+use zeroize::Zeroizing;
 const MAX_SESSION: u64 = 64 << 20;
 
 fn open_regular(path: &std::path::Path, lock: bool) -> Result<File> {
@@ -45,7 +47,7 @@ use std::{
 pub struct State {
     version: u8,
     pub home: i32,
-    keys: HashMap<i32, (String, i64)>,
+    keys: HashMap<i32, (Zeroizing<String>, i64)>,
     pub peers: HashMap<i64, Value>,
     pub me: Option<i64>,
     pub updates: Option<Value>,
@@ -94,9 +96,25 @@ impl Store {
                     for (&dc, (key, _)) in &data.keys {
                         ensure!(
                             (1..=5).contains(&dc)
-                                && tl::bytes(&Value::String(key.clone()))?.len() == 256,
+                                && key.len() == 344
+                                && Zeroizing::new(STANDARD.decode(key.as_bytes())?).len() == 256,
                             "invalid session key"
                         )
+                    }
+                    ensure!(
+                        data.me.is_none_or(|id| id > 0)
+                            && data.peers.iter().all(|(&id, peer)| PeerId::parse(peer)
+                                == Some(PeerId(id))
+                                && (peer["access_hash"].is_null() || peer["access_hash"].is_i64())),
+                        "invalid session peer"
+                    );
+                    if let Some(u) = &data.updates {
+                        ensure!(
+                            ["pts", "qts", "date"].iter().all(|k| u[*k]
+                                .as_i64()
+                                .is_some_and(|n| (0..=i32::MAX as i64).contains(&n))),
+                            "invalid update checkpoint"
+                        );
                     }
                     ensure!(
                         data.channel_pts
@@ -120,10 +138,12 @@ impl Store {
         })
     }
     pub fn key(&self, dc: i32) -> Option<(AuthKey, i64)> {
-        let (key, salt) = self.data.lock().unwrap().keys.get(&dc)?.clone();
+        let data = self.data.lock().unwrap();
+        let (key, salt) = data.keys.get(&dc)?;
+        let bytes = Zeroizing::new(STANDARD.decode(key.as_bytes()).ok()?);
         Some((
-            AuthKey::from_bytes(tl::bytes(&Value::String(key)).ok()?.try_into().ok()?),
-            salt,
+            AuthKey::from_bytes(bytes.as_slice().try_into().ok()?),
+            *salt,
         ))
     }
     pub fn set_key(&self, dc: i32, key: &AuthKey, salt: i64) -> Result<()> {
@@ -131,7 +151,7 @@ impl Store {
             .lock()
             .unwrap()
             .keys
-            .insert(dc, (tl::binary(key.as_bytes()), salt));
+            .insert(dc, (Zeroizing::new(tl::binary(key.as_bytes())), salt));
         self.save(false)
     }
     pub fn save(&self, release: bool) -> Result<()> {
@@ -158,6 +178,28 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_invalid_peers_and_checkpoints() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bad.dzsession");
+        let store = Store::open(Some(path.clone()))?;
+        store
+            .data
+            .lock()
+            .unwrap()
+            .peers
+            .insert(1, serde_json::json!({"_":"user","id":2}));
+        store.save(false)?;
+        // Release the lock without persisting a new copy.
+        drop(store);
+        assert!(Store::open(Some(path.clone())).is_err());
+        std::fs::remove_file(&path)?;
+        let store = Store::open(Some(path.clone()))?;
+        store.data.lock().unwrap().updates = Some(serde_json::json!({"pts":-1,"qts":0,"date":1}));
+        store.save(true)?;
+        assert!(Store::open(Some(path)).is_err());
+        Ok(())
+    }
     #[test]
     fn reject_oversize_and_non_regular() -> Result<()> {
         let dir = tempfile::tempdir()?;

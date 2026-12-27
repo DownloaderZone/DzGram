@@ -128,6 +128,11 @@ enum Chat {
     Id(i64),
     Name(String),
 }
+#[derive(FromPyObject)]
+enum Users {
+    One(Chat),
+    Many(Vec<Chat>),
+}
 
 impl Chat {
     fn key(self) -> String {
@@ -145,6 +150,7 @@ struct User {
     first_name: Option<String>,
     last_name: Option<String>,
     is_bot: bool,
+    is_premium: bool,
 }
 
 impl From<dzgram::User> for User {
@@ -155,6 +161,7 @@ impl From<dzgram::User> for User {
             first_name: user.first_name().map(String::from),
             last_name: user.last_name().map(String::from),
             is_bot: user.is_bot(),
+            is_premium: user.is_premium(),
         }
     }
 }
@@ -253,6 +260,19 @@ struct Client(Arc<dzgram::Client>);
 
 #[pymethods]
 impl Client {
+    fn __aenter__<'a>(slf: Py<Self>, py: Python<'a>) -> Awaitable<'a> {
+        run(py, async move { Ok(slf) })
+    }
+    fn __aexit__<'a>(
+        &self,
+        py: Python<'a>,
+        exc_type: &Bound<'a, PyAny>,
+        exc: &Bound<'a, PyAny>,
+        tb: &Bound<'a, PyAny>,
+    ) -> Awaitable<'a> {
+        let _ = (exc_type, exc, tb);
+        self.close(py)
+    }
     #[staticmethod]
     #[pyo3(signature=(api_id, api_hash, session=None, *, transfer_window=16, media_connections=8))]
     fn open(
@@ -318,7 +338,102 @@ impl Client {
     }
     fn check_password<'a>(&self, py: Python<'a>, password: String) -> Awaitable<'a> {
         let c = self.0.clone();
+        let password = zeroize::Zeroizing::new(password);
         run(py, async move { c.check_password(&password).await })
+    }
+    fn get_users<'a>(&self, py: Python<'a>, user_ids: Users) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            let (single, ids) = match user_ids {
+                Users::One(id) => (true, vec![id.key()]),
+                Users::Many(ids) => (false, ids.into_iter().map(Chat::key).collect()),
+            };
+            let mut users = c
+                .get_users(&ids)
+                .await?
+                .into_iter()
+                .map(User::from)
+                .collect::<Vec<_>>();
+            if single {
+                let Some(user) = users.pop() else {
+                    return Err(std::io::Error::other("user not found").into());
+                };
+                Ok(Python::attach(|py| Py::new(py, user).map(Py::into_any))?)
+            } else {
+                Ok(Python::attach(|py| {
+                    pyo3::types::PyList::new(py, users).map(|list| list.into_any().unbind())
+                })?)
+            }
+        })
+    }
+    fn get_contacts<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.get_contacts()
+                .await?
+                .into_iter()
+                .map(User::from)
+                .collect::<Vec<_>>())
+        })
+    }
+    fn get_contacts_count<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.get_contacts_count().await })
+    }
+    fn get_common_chats<'a>(&self, py: Python<'a>, user_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.get_common_chats(&user_id.key())
+                .await?
+                .iter()
+                .map(Dialog::from)
+                .collect::<Vec<_>>())
+        })
+    }
+    fn block_user<'a>(&self, py: Python<'a>, user_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.set_blocked(&user_id.key(), true).await })
+    }
+    fn unblock_user<'a>(&self, py: Python<'a>, user_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.set_blocked(&user_id.key(), false).await },
+        )
+    }
+    fn get_password_hint<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.get_password_hint().await })
+    }
+    #[pyo3(signature=(offline=false))]
+    fn update_status<'a>(&self, py: Python<'a>, offline: bool) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.update_status(offline).await })
+    }
+    #[pyo3(signature=(first_name=None,last_name=None,bio=None))]
+    fn update_profile<'a>(
+        &self,
+        py: Python<'a>,
+        first_name: Option<String>,
+        last_name: Option<String>,
+        bio: Option<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.update_profile(first_name.as_deref(), last_name.as_deref(), bio.as_deref())
+                .await
+        })
+    }
+    fn check_username<'a>(&self, py: Python<'a>, username: String) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.check_username(&username).await })
+    }
+    fn set_username<'a>(&self, py: Python<'a>, username: String) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.set_username(&username).await })
+    }
+    fn sign_in_bot<'a>(&self, py: Python<'a>, bot_token: String) -> Awaitable<'a> {
+        self.start_bot(py, bot_token)
     }
     fn get_me<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
@@ -341,6 +456,243 @@ impl Client {
                 .map(Dialog::from)
                 .collect::<Vec<_>>())
         })
+    }
+    fn get_dialogs_count<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.get_dialogs_count().await })
+    }
+    fn get_chat_history_count<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.get_chat_history_count(&chat_id.key()).await },
+        )
+    }
+    #[pyo3(signature=(chat_id, query, limit=100))]
+    fn search_messages<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        query: String,
+        limit: usize,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.search_messages(&chat_id.key(), &query, limit)
+                .await?
+                .into_iter()
+                .map(Message)
+                .collect::<Vec<_>>())
+        })
+    }
+    fn search_messages_count<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        query: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.search_messages_count(&chat_id.key(), &query).await
+        })
+    }
+    #[pyo3(signature=(chat_id,max_id=0))]
+    fn read_chat_history<'a>(&self, py: Python<'a>, chat_id: Chat, max_id: i32) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.read_chat_history(&chat_id.key(), max_id).await
+        })
+    }
+    fn mark_chat_unread<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.mark_chat_unread(&chat_id.key()).await })
+    }
+    fn edit_message_text<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+        text: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Message(
+                c.edit_message_text(&chat_id.key(), message_id, &text)
+                    .await?,
+            ))
+        })
+    }
+    fn edit_message_caption<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+        caption: String,
+    ) -> Awaitable<'a> {
+        self.edit_message_text(py, chat_id, message_id, caption)
+    }
+    #[pyo3(signature=(chat_id,message_id,disable_notification=false))]
+    fn pin_chat_message<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+        disable_notification: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.pin_chat_message(&chat_id.key(), message_id, disable_notification)
+                .await
+        })
+    }
+    fn unpin_chat_message<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.unpin_chat_message(&chat_id.key(), message_id).await
+        })
+    }
+    #[pyo3(signature=(chat_id,message_id,emoji=None,big=false))]
+    fn send_reaction<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+        emoji: Option<String>,
+        big: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.send_reaction(&chat_id.key(), message_id, emoji.as_deref(), big)
+                .await
+        })
+    }
+    #[pyo3(signature=(chat_id,emoji="🎲"),text_signature="($self, chat_id, emoji='\\U0001f3b2')")]
+    fn send_dice<'a>(&self, py: Python<'a>, chat_id: Chat, emoji: &str) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let emoji = emoji.to_owned();
+        run(py, async move {
+            Ok(Message(c.send_dice(&chat_id.key(), &emoji).await?))
+        })
+    }
+    #[pyo3(signature=(chat_id,phone_number,first_name,last_name=None,vcard=None))]
+    fn send_contact<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        phone_number: String,
+        first_name: String,
+        last_name: Option<String>,
+        vcard: Option<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Message(
+                c.send_contact(
+                    &chat_id.key(),
+                    &phone_number,
+                    &first_name,
+                    &last_name.unwrap_or_default(),
+                    &vcard.unwrap_or_default(),
+                )
+                .await?,
+            ))
+        })
+    }
+    fn send_location<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        latitude: f64,
+        longitude: f64,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Message(
+                c.send_location(&chat_id.key(), latitude, longitude).await?,
+            ))
+        })
+    }
+    fn send_venue<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        latitude: f64,
+        longitude: f64,
+        title: String,
+        address: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Message(
+                c.send_venue(&chat_id.key(), latitude, longitude, &title, &address)
+                    .await?,
+            ))
+        })
+    }
+    fn forward_message<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        from_chat_id: Chat,
+        message_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Message(
+                c.forward_message(&chat_id.key(), &from_chat_id.key(), message_id)
+                    .await?,
+            ))
+        })
+    }
+    fn copy_message<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        from_chat_id: Chat,
+        message_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Message(
+                c.copy_message(&chat_id.key(), &from_chat_id.key(), message_id)
+                    .await?,
+            ))
+        })
+    }
+    #[pyo3(signature=(chat_id,document,caption=String::new()))]
+    fn send_document<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        document: PathBuf,
+        caption: String,
+    ) -> Awaitable<'a> {
+        self.send_file(py, chat_id, document, caption, false)
+    }
+    #[pyo3(signature=(chat_id,photo,caption=String::new()))]
+    fn send_photo<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        photo: PathBuf,
+        caption: String,
+    ) -> Awaitable<'a> {
+        self.send_file(py, chat_id, photo, caption, true)
+    }
+    #[pyo3(signature=(message,file_name,*,download_window=None))]
+    fn download_media<'a>(
+        &self,
+        py: Python<'a>,
+        message: &Message,
+        file_name: PathBuf,
+        download_window: Option<usize>,
+    ) -> Awaitable<'a> {
+        message.download_media(py, file_name, download_window)
     }
     #[pyo3(signature=(chat, text, *, parse_mode=None, reply_to=None))]
     fn send_message<'a>(

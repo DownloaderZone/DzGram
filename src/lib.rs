@@ -25,6 +25,8 @@ mod crypto;
 pub mod file_id;
 mod media;
 mod messages;
+#[cfg(all(test, target_os = "linux"))]
+mod staging;
 mod storage;
 pub mod tl;
 mod wire;
@@ -34,3 +36,4 @@ pub mod telegram {
 pub use anyhow::Result;
 pub use client::*;
 pub use messages::*;
+pub use wire::TelegramError;

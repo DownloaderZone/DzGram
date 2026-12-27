@@ -12,6 +12,31 @@ from dzgram import Client, FileId, FileUniqueId
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_context_manager_releases_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "managed.dzsession"
+            client = await Client.open(1, "hash", path)
+            with self.assertRaisesRegex(ValueError, "application error"):
+                async with client as app:
+                    self.assertIs(app, client)
+                    raise ValueError("application error")
+            async with await Client.open(1, "hash", path) as reopened:
+                await reopened.flush_session()
+
+    async def test_messaging_validation(self):
+        async with await Client.open(1, "hash") as app:
+            self.assertEqual(await app.search_messages("me", "text", limit=0), [])
+            self.assertEqual(await app.get_users([]), [])
+            with self.assertRaisesRegex(RuntimeError, "no profile fields"):
+                await app.update_profile()
+            with self.assertRaisesRegex(RuntimeError, "expected a user"):
+                await app.get_users(-5)
+            for call in (app.send_location("me", 91, 0), app.send_venue("me", 0, 181, "", ""),
+                         app.send_dice("me", "oops"), app.copy_message("me", "me", 0),
+                         app.pin_chat_message("me", -1), app.send_contact("me", "", "test"),
+                         app.read_chat_history("me", -1), app.send_reaction("me", 0)):
+                with self.assertRaises(RuntimeError):
+                    await call
     def test_documented_signatures(self):
         stub = Path(dzgram.__file__).with_name("_native.pyi")
         for cls in ast.parse(stub.read_text(encoding="utf-8")).body:
