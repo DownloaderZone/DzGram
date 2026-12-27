@@ -178,6 +178,16 @@ to upload and 47.05 s to download, including any waits.
 The first 1 GiB download exhausted the server's disk quota. The reported
 run used RAM-backed temporary storage and removed the source before download.
 
+#### Live 4 GB Premium transfer
+
+DzGram `3.0.0a11` (`5268fb3`) transferred 4,000,000,000 bytes through
+Saved Messages on a Linux server at **111.92 MiB/s upload** and **121.22
+MiB/s download**, including SHA-256 verification in the download time.
+The digest matched and message deletion was verified. To fit the server's
+RAM limit, this single run used a sparse source with 4 KiB of random data
+per 512 KiB and released downloaded blocks after hashing them. It had no
+matching Python baseline.
+
 #### Reproduction
 
 To reproduce a live run, install DzGram and set `TG_ID` and `TG_HASH`
