@@ -64,14 +64,7 @@ fn endpoint(config: &V, dc: i32) -> Result<SocketAddrV4> {
             }
             let ip = v["ip_address"].as_str()?.parse::<Ipv4Addr>().ok()?;
             let port = u16::try_from(v["port"].as_u64()?).ok()?;
-            if port == 0
-                || ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_broadcast()
-            {
+            if port == 0 || !crate::wire::public_route(ip) {
                 return None;
             }
             Some(SocketAddrV4::new(ip, port))
@@ -237,6 +230,16 @@ mod tests {
         config["dc_options"][0]["cdn"] = json!(true);
         assert_eq!(endpoint(&config, 9)?.port(), 443);
         assert!(endpoint(&config, 8).is_err());
+        for ip in [
+            "100.64.0.1",
+            "192.0.2.1",
+            "198.19.0.1",
+            "240.1.2.3",
+            "0.1.2.3",
+        ] {
+            config["dc_options"][0]["ip_address"] = json!(ip);
+            assert!(endpoint(&config, 9).is_err());
+        }
         let mut der = vec![0x30, 0x82, 1, 10, 2, 0x82, 1, 1, 0];
         der.extend_from_slice(&crate::crypto::MODULUS.to_be_bytes());
         der.extend([2, 3, 1, 0, 1]);

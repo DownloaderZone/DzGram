@@ -300,6 +300,10 @@ impl Client {
         let c = self.0.clone();
         run(py, async move { c.send_code(&phone).await })
     }
+    fn send_code_info<'a>(&self, py: Python<'a>, phone: String) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.send_code_info(&phone).await })
+    }
     fn sign_in<'a>(&self, py: Python<'a>, code: String) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move { c.sign_in(&code).await })

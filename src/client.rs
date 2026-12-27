@@ -196,10 +196,19 @@ impl Client {
     pub async fn close(&self) -> Result<()> {
         self.0.stop.send_replace(true);
         self.0.transfers.close();
+        let mut workers: Vec<_> = self.0.links.lock().unwrap().values().cloned().collect();
+        workers.extend(self.0.media.lock().unwrap().values().flatten().cloned());
+        let mut failure = None;
+        for worker in workers {
+            if let Err(e) = worker.join().await {
+                failure = Some(e);
+            }
+        }
         self.0.links.lock().unwrap().clear();
         self.0.media.lock().unwrap().clear();
         let store = self.0.store.clone();
-        tokio::task::spawn_blocking(move || store.save(true)).await?
+        tokio::task::spawn_blocking(move || store.save(true)).await??;
+        failure.map_or(Ok(()), Err)
     }
     pub(crate) fn home(&self) -> i32 {
         self.0.store.data.lock().unwrap().home
@@ -481,6 +490,15 @@ impl Client {
         Ok(user)
     }
     pub async fn send_code(&self, phone: &str) -> Result<()> {
+        self.send_code_info(phone).await.map(|_| ())
+    }
+    /// Request one login code and return Telegram's delivery constructor,
+    /// optional next delivery constructor and optional wait in seconds.
+    /// Call this instead of `send_code` when displaying login instructions.
+    pub async fn send_code_info(
+        &self,
+        phone: &str,
+    ) -> Result<(String, Option<String>, Option<u32>)> {
         ensure!(!phone.trim().is_empty(), "phone is required");
         let mut state = self.0.login.lock().await;
         ensure!(!self.is_authorized().await?, "already signed in");
@@ -497,7 +515,11 @@ impl Client {
                 .context("missing login challenge")?
                 .into(),
         );
-        Ok(())
+        Ok((
+            kind(&r["type"]).to_owned(),
+            r["next_type"]["_"].as_str().map(str::to_owned),
+            r["timeout"].as_u64().and_then(|n| u32::try_from(n).ok()),
+        ))
     }
     /// Submit the login code. On `Ok(false)`, continue with [`Self::check_password`].
     pub async fn sign_in(&self, code: &str) -> Result<bool> {
@@ -813,6 +835,38 @@ mod tests {
     use super::*;
     use crate::InputMessage;
     #[tokio::test]
+    async fn concurrent_close_stops_workers_before_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("close.dzsession");
+        let app = Client::open(1, "test".into(), Some(path.clone())).await?;
+        let link = app.link(2)?;
+        let (a, b) = tokio::join!(app.close(), app.close());
+        a?;
+        b?;
+        assert!(link.enqueue(vec![]).await.is_err());
+        Client::open(1, "test".into(), Some(path))
+            .await?
+            .close()
+            .await
+    }
+    #[tokio::test]
+    async fn oversized_download_rejected_before_network() -> Result<()> {
+        let client = Client::open(1, "test".into(), None).await?;
+        client.0.tx.try_send(Ok(json!({"_":"updateNewMessage","message":{"_":"message","id":1,"peer_id":{"_":"peerUser","user_id":9},
+            "media":{"_":"messageMediaDocument","document":{"_":"document","size":4294967297u64}}}}))).unwrap();
+        let msg = client.next_message().await?;
+        let dir = tempfile::tempdir()?;
+        assert_eq!(
+            msg.download_media(dir.path().join("large"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "download exceeds 4 GiB"
+        );
+        assert!(client.0.links.lock().unwrap().is_empty());
+        client.close().await
+    }
+    #[tokio::test]
     async fn invalid_cdn_redirect_never_replaces_existing_file() -> Result<()> {
         let client = Client::open(1, "test".into(), None).await?;
         let link = Link::fixture(|q| {
@@ -844,7 +898,7 @@ mod tests {
             let link = Link::fixture(move |q| match kind(&q) {
                 "updates.getState" => bail!("401 AUTH_KEY_UNREGISTERED"),
                 "auth.sendCode" => Ok(
-                    json!({"_":"auth.sentCode","type":{"_":"auth.sentCodeTypeApp","length":5},"phone_code_hash":"fixture"}),
+                    json!({"_":"auth.sentCode","type":{"_":"auth.sentCodeTypeApp","length":5},"phone_code_hash":"fixture","next_type":{"_":"auth.codeTypeSms"},"timeout":60}),
                 ),
                 "auth.signIn" => {
                     assert_eq!(q["phone_code_hash"], "fixture");
@@ -861,7 +915,18 @@ mod tests {
                 other => bail!("unexpected {other}"),
             });
             client.0.links.lock().unwrap().insert(2, Arc::new(link));
-            client.send_code("+15550100").await?;
+            if two_step {
+                assert_eq!(
+                    client.send_code_info("+15550100").await?,
+                    (
+                        "auth.sentCodeTypeApp".into(),
+                        Some("auth.codeTypeSms".into()),
+                        Some(60)
+                    )
+                );
+            } else {
+                client.send_code("+15550100").await?;
+            }
             assert_eq!(
                 client.sign_in("00000").await.unwrap_err().to_string(),
                 "400 PHONE_CODE_INVALID"

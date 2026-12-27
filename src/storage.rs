@@ -3,6 +3,40 @@ use crate::{Result, tl};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Read;
+const MAX_SESSION: u64 = 64 << 20;
+
+fn open_regular(path: &std::path::Path, lock: bool) -> Result<File> {
+    if let Ok(meta) = path.symlink_metadata() {
+        ensure!(meta.is_file(), "session and lock must be regular files");
+    }
+    let mut options = File::options();
+    options.read(true).write(lock).create(lock).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "expected regular session file");
+    #[cfg(unix)]
+    if !lock {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.mode() & 0o077 == 0,
+            "session must be private (chmod 600)"
+        );
+    }
+    Ok(file)
+}
 use std::{
     collections::HashMap, fs::File, io::ErrorKind, net::SocketAddrV4, path::PathBuf, sync::Mutex,
 };
@@ -43,18 +77,16 @@ impl Store {
                 "expected a .dzsession path"
             );
             let path = std::path::absolute(path)?;
-            let lock = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path.with_extension("dzsession.lock"))?;
+            let lock = open_regular(&path.with_extension("dzsession.lock"), true)?;
             lock.try_lock()
                 .context("session already in use or unavailable")?;
-            match File::open(&path) {
+            match open_regular(&path, false) {
                 Ok(f) => {
-                    data = serde_json::from_reader(f)
+                    ensure!(f.metadata()?.len() <= MAX_SESSION, "session exceeds 64 MiB");
+                    let mut reader = std::io::BufReader::new(f.take(MAX_SESSION + 1));
+                    data = serde_json::from_reader(&mut reader)
                         .context("invalid or incompatible session; use a new .dzsession path")?;
+                    ensure!(reader.get_ref().limit() > 0, "session exceeds 64 MiB");
                     ensure!(
                         data.version == 1 && (1..=5).contains(&data.home),
                         "unsupported session"
@@ -73,8 +105,10 @@ impl Store {
                         "invalid channel checkpoint"
                     );
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == ErrorKind::NotFound) => {}
+                Err(e) => return Err(e),
             }
             file = Some((path, lock))
         }
@@ -105,6 +139,10 @@ impl Store {
         if let Some((path, _)) = &*guard {
             let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
             serde_json::to_writer(&mut tmp, &*self.data.lock().unwrap())?;
+            ensure!(
+                tmp.as_file().metadata()?.len() <= MAX_SESSION,
+                "session exceeds 64 MiB"
+            );
             tmp.as_file().sync_all()?;
             tmp.persist(path)?;
             #[cfg(unix)]
@@ -113,6 +151,41 @@ impl Store {
                 guard.take();
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_oversize_and_non_regular() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.dzsession");
+        std::fs::create_dir(&path)?;
+        assert!(Store::open(Some(path.clone())).is_err());
+        std::fs::remove_dir(&path)?;
+        Store::open(Some(path.clone()))?.save(true)?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_len(MAX_SESSION + 1)?;
+        assert!(Store::open(Some(path)).is_err());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn reject_shared_files_and_links() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.dzsession");
+        Store::open(Some(path.clone()))?.save(true)?;
+        assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
+        let alias = dir.path().join("alias.dzsession");
+        symlink(&path, &alias)?;
+        assert!(Store::open(Some(alias)).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        assert!(Store::open(Some(path)).is_err());
         Ok(())
     }
 }

@@ -12,6 +12,13 @@ storage. Allow one process per session. The JSON contains unencrypted
 authorization keys. Exclude it from logs, crash reports and build artifacts.
 Revoke exposed sessions from Telegram's Devices screen.
 
+Session and lock paths must be regular files. Session JSON is limited to
+64 MiB. On Unix, restrict existing sessions with `chmod 600` before opening
+them. Use a private parent directory (`0700` on Unix, a per-user ACL on
+Windows). Protect backups, swap and crash dumps as credentials.
+Stop and await application tasks before closing the client. `close()` waits
+for the primary and pooled connection workers before releasing the lock.
+
 Use a single update consumer. Record an incoming message and its work in
 durable application storage before advancing to the next message. For a
 new-message handler, deduplicate by account, chat and message ID. Edits need
@@ -35,6 +42,9 @@ history. Flushing per message has disk overhead; batching increases the
 number of messages that can replay after a crash.
 
 ## Failure handling
+
+- Downloads have a 4 GiB size limit and a 24-hour deadline, including time
+  waiting for transfer slots. Reserve enough space for the temporary output.
 
 - Known-size CDN downloads use an isolated temporary connection. A failed
   integrity check stops the download and preserves the destination. Invalid

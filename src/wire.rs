@@ -218,6 +218,20 @@ fn unpack(body: &[u8]) -> Result<Cow<'_, [u8]>> {
 }
 // Only consume production routes from the authenticated primary connection.
 // CDN and obfuscated-only endpoints need a different transfer protocol.
+pub(crate) fn public_route(ip: Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && !matches!(
+            ip.octets(),
+            [0 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [192, 0, 0, _]
+                | [192, 88, 99, _]
+                | [198, 18..=19, ..]
+        )
+}
 fn media_routes(config: &V) -> HashMap<i32, SocketAddrV4> {
     let mut routes = HashMap::new();
     if kind(config) != "config" || config["test_mode"] != false {
@@ -245,13 +259,7 @@ fn media_routes(config: &V) -> HashMap<i32, SocketAddrV4> {
         let Some(port @ 1..=65535) = option["port"].as_u64() else {
             continue;
         };
-        if ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || ip.is_broadcast()
-        {
+        if !public_route(ip) {
             continue;
         }
         routes
@@ -569,12 +577,24 @@ impl Pending {
         }
     }
 }
-pub struct Link(mpsc::Sender<Request>);
+pub struct Link(
+    mpsc::Sender<Request>,
+    tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+);
 impl Link {
+    pub async fn join(&self) -> Result<()> {
+        let mut task = self.1.lock().await;
+        if let Some(handle) = task.as_mut() {
+            let result = handle.await;
+            task.take();
+            result.context("connection worker failed")?;
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
         let (tx, rx) = mpsc::channel(32);
-        (Self(tx), rx)
+        (Self(tx, Default::default()), rx)
     }
     #[cfg(test)]
     pub(crate) fn fixture(mut handler: impl FnMut(V) -> Result<V> + Send + 'static) -> Self {
@@ -587,7 +607,7 @@ impl Link {
                 let _ = reply.send(result);
             }
         });
-        Self(tx)
+        Self(tx, Default::default())
     }
     pub fn start(
         dc: i32,
@@ -598,7 +618,7 @@ impl Link {
         gate: Option<Arc<tokio::sync::Semaphore>>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<Request>(32);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let media = gate.is_some();
             let run = async {
                 while let Some((body, reply)) = rx.recv().await {
@@ -652,7 +672,7 @@ impl Link {
             };
             tokio::select! {_=stop.wait_for(|v|*v)=>{},_=run=>{}}
         });
-        Self(tx)
+        Self(tx, tokio::sync::Mutex::new(Some(task)))
     }
     pub async fn invoke(&self, body: Vec<u8>) -> Result<Vec<u8>> {
         self.enqueue(body).await?.await.context("client closed")?
@@ -809,7 +829,7 @@ mod tests {
     async fn routes_reversed_container_and_cancelled_reply() -> Result<()> {
         let (mut conn, mut server, _rx) = pair().await?;
         let (tx, mut rx) = mpsc::channel(8);
-        let link = Link(tx);
+        let link = Link(tx, Default::default());
         let worker =
             tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new(), false).await });
         timeout(Duration::from_secs(5), async {
@@ -853,7 +873,7 @@ mod tests {
         for width in [1, 8] {
             let (mut conn, mut server, _rx) = pair().await?;
             let (tx, mut rx) = mpsc::channel(32);
-            let link = Link(tx);
+            let link = Link(tx, Default::default());
             let worker =
                 tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new(), false).await });
             let mock = tokio::spawn(async move {

@@ -9,6 +9,7 @@ use tokio::{
 };
 
 const PART: usize = 512 * 1024;
+const MAX_DOWNLOAD: u64 = 1 << 32;
 
 // Reserve the TL header, then read straight into the request's payload.
 fn upload_request(id: i64, part: usize, total: usize, big: bool, len: usize) -> (Vec<u8>, usize) {
@@ -240,6 +241,14 @@ impl Message {
         path: impl AsRef<Path>,
         download_window: Option<usize>,
     ) -> Result<bool> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(86400),
+            self.download_inner(path.as_ref(), download_window),
+        )
+        .await
+        .context("download deadline exceeded")?
+    }
+    async fn download_inner(&self, path: &Path, download_window: Option<usize>) -> Result<bool> {
         ensure!(
             download_window.is_none_or(|n| (1..=16).contains(&n)),
             "download_window must be between 1 and 16"
@@ -275,6 +284,10 @@ impl Message {
         } else {
             return Ok(false);
         };
+        ensure!(
+            expected.is_none_or(|size| size <= MAX_DOWNLOAD),
+            "download exceeds 4 GiB"
+        );
         let dc = i32::try_from(num(&item["dc_id"])?)?;
         let location = json!({"_":location,"id":item["id"],"access_hash":item["access_hash"],"file_reference":item["file_reference"],"thumb_size":thumb});
         let location = encode(&location)?;
@@ -336,7 +349,9 @@ impl Message {
                         .enqueue(download_request(&location, next, limit, cdn))
                         .await?,
                 ));
-                next += limit as u64;
+                next = next
+                    .checked_add(limit as u64)
+                    .context("download offset overflow")?;
             }
             // Correlation happens in the transport. Consume receivers in file order.
             let response = match pending
@@ -400,6 +415,10 @@ impl Message {
                     "incomplete download"
                 );
             }
+            ensure!(
+                chunk.len() as u64 <= MAX_DOWNLOAD - written,
+                "download exceeds 4 GiB"
+            );
             file.write_all(chunk).await?;
             written += chunk.len() as u64;
             if chunk.len() < limit {

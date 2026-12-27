@@ -192,6 +192,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "html-escape",
+ "libc",
  "md-5",
  "num-prime",
  "pbkdf2",
