@@ -7,6 +7,50 @@ use pyo3_async_runtimes::tokio::future_into_py;
 use std::{path::PathBuf, sync::Arc};
 
 type Awaitable<'py> = PyResult<Bound<'py, PyAny>>;
+#[pyfunction]
+fn _tl_schema() -> &'static str {
+    dzgram::tl::api_schema()
+}
+fn tl_input(data: &str) -> PyResult<serde_json::Value> {
+    if data.len() > 8 << 20 {
+        return Err(PyValueError::new_err("oversized TL representation"));
+    }
+    serde_json::from_str(data).map_err(|_| PyValueError::new_err("invalid TL representation"))
+}
+#[pyfunction]
+fn _tl_write<'a>(py: Python<'a>, data: &str) -> PyResult<Bound<'a, pyo3::types::PyBytes>> {
+    let bytes =
+        dzgram::tl::request(&tl_input(data)?).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(pyo3::types::PyBytes::new(py, &bytes))
+}
+fn raw_result(value: serde_json::Value) -> Result<Py<PyAny>> {
+    let data = zeroize::Zeroizing::new(serde_json::to_string(&value)?);
+    Ok(Python::attach(|py| -> PyResult<_> {
+        Ok(py
+            .import("dzgram.raw")?
+            .getattr("_decode")?
+            .call1((data.as_str(),))?
+            .unbind())
+    })?)
+}
+fn record(value: serde_json::Value, client: Option<Py<Client>>) -> Result<Py<PyAny>> {
+    let data = zeroize::Zeroizing::new(serde_json::to_string(&value)?);
+    Ok(Python::attach(|py| -> PyResult<_> {
+        Ok(py
+            .import("dzgram.types")?
+            .getattr("_decode")?
+            .call1((data.as_str(), client))?
+            .unbind())
+    })?)
+}
+
+#[derive(FromPyObject)]
+struct PhoneContact {
+    client_id: i64,
+    phone: String,
+    first_name: String,
+    last_name: String,
+}
 
 #[pyclass(frozen, module = "dzgram")]
 struct FileId(dzgram::file_id::FileId);
@@ -132,6 +176,19 @@ enum Chat {
 enum Users {
     One(Chat),
     Many(Vec<Chat>),
+}
+#[derive(FromPyObject)]
+enum MessageIds {
+    One(i32),
+    Many(Vec<i32>),
+}
+impl MessageIds {
+    fn ids(self) -> Vec<i32> {
+        match self {
+            Self::One(id) => vec![id],
+            Self::Many(ids) => ids,
+        }
+    }
 }
 impl Users {
     fn keys(self) -> Vec<String> {
@@ -282,23 +339,34 @@ impl Client {
         self.close(py)
     }
     #[staticmethod]
-    #[pyo3(signature=(api_id, api_hash, session=None, *, transfer_window=16, media_connections=8))]
-    fn open(
-        py: Python<'_>,
+    #[pyo3(signature=(api_id, api_hash, session=None, *, transfer_window=16, media_connections=8, session_key=None))]
+    fn open<'a>(
+        py: Python<'a>,
         api_id: i32,
         api_hash: String,
         session: Option<PathBuf>,
         transfer_window: usize,
         media_connections: usize,
-    ) -> Awaitable<'_> {
+        session_key: Option<&[u8]>,
+    ) -> Awaitable<'a> {
+        let session_key = session_key
+            .map(|key| {
+                <[u8; 32]>::try_from(key)
+                    .map(zeroize::Zeroizing::new)
+                    .map_err(|_| {
+                        PyValueError::new_err("session_key must contain exactly 32 random bytes")
+                    })
+            })
+            .transpose()?;
         run(py, async move {
             Ok(Self(Arc::new(
-                dzgram::Client::open_with_pool(
+                dzgram::Client::open_with_session_key(
                     api_id,
                     api_hash,
                     session,
                     transfer_window,
                     media_connections,
+                    session_key,
                 )
                 .await?,
             )))
@@ -318,6 +386,7 @@ impl Client {
         run(py, async move { c.is_authorized().await })
     }
     fn start_bot<'a>(&self, py: Python<'a>, token: String) -> Awaitable<'a> {
+        let token = zeroize::Zeroizing::new(token);
         let c = self.0.clone();
         run(
             py,
@@ -341,6 +410,7 @@ impl Client {
         run(py, async move { c.send_code_info(&phone).await })
     }
     fn sign_in<'a>(&self, py: Python<'a>, code: String) -> Awaitable<'a> {
+        let code = zeroize::Zeroizing::new(code);
         let c = self.0.clone();
         run(py, async move { c.sign_in(&code).await })
     }
@@ -710,6 +780,122 @@ impl Client {
             }
         })
     }
+    fn get_active_sessions<'a>(slf: Py<Self>, py: Python<'a>) -> Awaitable<'a> {
+        let c = slf.borrow(py).0.clone();
+        run(py, async move {
+            record(c.get_active_sessions().await?, Some(slf))
+        })
+    }
+    fn accept_terms_of_service<'a>(
+        &self,
+        py: Python<'a>,
+        terms_of_service_id: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.accept_terms_of_service(&terms_of_service_id).await
+        })
+    }
+    fn send_recovery_code<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.send_recovery_code().await })
+    }
+    #[pyo3(signature=(user_id,first_name,last_name="",phone_number="",share_phone_number=false))]
+    fn add_contact<'a>(
+        &self,
+        py: Python<'a>,
+        user_id: Chat,
+        first_name: String,
+        last_name: &str,
+        phone_number: &str,
+        share_phone_number: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let (last, phone) = (last_name.to_owned(), phone_number.to_owned());
+        run(py, async move {
+            Ok(User::from(
+                c.add_contact(
+                    &user_id.key(),
+                    &first_name,
+                    &last,
+                    &phone,
+                    share_phone_number,
+                )
+                .await?,
+            ))
+        })
+    }
+    fn delete_contacts<'a>(&self, py: Python<'a>, user_ids: Users) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            let single = matches!(user_ids, Users::One(_));
+            let Some(users) = c.delete_contacts(&user_ids.keys()).await? else {
+                return Ok(None);
+            };
+            let mut users = users.into_iter().map(User::from);
+            if single {
+                Ok(users
+                    .next()
+                    .map(|u| Python::attach(|py| Py::new(py, u).map(Py::into_any)))
+                    .transpose()?)
+            } else {
+                Ok(Some(Python::attach(|py| {
+                    pyo3::types::PyList::new(py, users).map(|list| list.into_any().unbind())
+                })?))
+            }
+        })
+    }
+    fn import_contacts<'a>(&self, py: Python<'a>, contacts: Vec<PhoneContact>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            let contacts = contacts
+                .into_iter()
+                .map(|p| dzgram::PhoneContact {
+                    client_id: p.client_id,
+                    phone: p.phone,
+                    first_name: p.first_name,
+                    last_name: p.last_name,
+                })
+                .collect::<Vec<_>>();
+            record(c.import_contacts(&contacts).await?, None)
+        })
+    }
+    fn import_card<'a>(&self, py: Python<'a>, export_card: Vec<i32>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(User::from(c.import_card(&export_card).await?))
+        })
+    }
+    #[pyo3(signature=(revoke=false,temporary=false))]
+    fn export_no_paid_messages_token<'a>(
+        &self,
+        py: Python<'a>,
+        revoke: bool,
+        temporary: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            record(
+                c.export_no_paid_messages_token(revoke, temporary).await?,
+                None,
+            )
+        })
+    }
+    fn import_no_paid_messages_token<'a>(
+        &self,
+        py: Python<'a>,
+        user_id: Chat,
+        token: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let token = zeroize::Zeroizing::new(token);
+        run(py, async move {
+            Ok(User::from(
+                c.import_no_paid_messages_token(&user_id.key(), &token)
+                    .await?,
+            ))
+        })
+    }
     fn get_contacts<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move {
@@ -734,16 +920,31 @@ impl Client {
                 .collect::<Vec<_>>())
         })
     }
-    fn block_user<'a>(&self, py: Python<'a>, user_id: Chat) -> Awaitable<'a> {
+    #[pyo3(signature=(user_id,my_stories_from=None))]
+    fn block_user<'a>(
+        &self,
+        py: Python<'a>,
+        user_id: Chat,
+        my_stories_from: Option<bool>,
+    ) -> Awaitable<'a> {
         let c = self.0.clone();
-        run(py, async move { c.set_blocked(&user_id.key(), true).await })
+        run(py, async move {
+            c.set_blocked_scope(&user_id.key(), true, my_stories_from.unwrap_or(false))
+                .await
+        })
     }
-    fn unblock_user<'a>(&self, py: Python<'a>, user_id: Chat) -> Awaitable<'a> {
+    #[pyo3(signature=(user_id,my_stories_from=None))]
+    fn unblock_user<'a>(
+        &self,
+        py: Python<'a>,
+        user_id: Chat,
+        my_stories_from: Option<bool>,
+    ) -> Awaitable<'a> {
         let c = self.0.clone();
-        run(
-            py,
-            async move { c.set_blocked(&user_id.key(), false).await },
-        )
+        run(py, async move {
+            c.set_blocked_scope(&user_id.key(), false, my_stories_from.unwrap_or(false))
+                .await
+        })
     }
     fn get_password_hint<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
@@ -782,6 +983,491 @@ impl Client {
     fn get_me<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move { Ok(User::from(c.raw().get_me().await?)) })
+    }
+    #[pyo3(signature=(query,limit=10,personalize_result=false))]
+    fn search_chats<'a>(
+        &self,
+        py: Python<'a>,
+        query: String,
+        limit: i32,
+        personalize_result: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.search_chats(&query, limit, personalize_result)
+                .await?
+                .iter()
+                .map(Dialog::from)
+                .collect::<Vec<_>>())
+        })
+    }
+    #[pyo3(signature=(chat_id,for_paid_reactions=None,for_live_stories=None))]
+    fn get_send_as_chats<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        for_paid_reactions: Option<bool>,
+        for_live_stories: Option<bool>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.get_send_as_chats(
+                &chat_id.key(),
+                for_paid_reactions.unwrap_or(false),
+                for_live_stories.unwrap_or(false),
+            )
+            .await?
+            .iter()
+            .map(Dialog::from)
+            .collect::<Vec<_>>())
+        })
+    }
+    #[pyo3(signature=(is_inactive_chat=false,is_my_public_has_username=true,is_my_public_location_based=false,check_created_my_public_chat_limit=false,is_suitable_for_my_personal_chat=false))]
+    fn get_created_chats<'a>(
+        &self,
+        py: Python<'a>,
+        is_inactive_chat: bool,
+        is_my_public_has_username: bool,
+        is_my_public_location_based: bool,
+        check_created_my_public_chat_limit: bool,
+        is_suitable_for_my_personal_chat: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            let mut peers = c
+                .get_created_chats(
+                    is_inactive_chat,
+                    is_my_public_location_based,
+                    check_created_my_public_chat_limit,
+                    is_suitable_for_my_personal_chat,
+                )
+                .await?;
+            if !is_inactive_chat && !is_my_public_has_username {
+                peers.retain(|p| p.username().is_none())
+            }
+            Ok(peers.iter().map(Dialog::from).collect::<Vec<_>>())
+        })
+    }
+    fn get_chat_members_count<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.get_chat_members_count(&chat_id.key()).await },
+        )
+    }
+    #[pyo3(signature=(chat_id=None))]
+    fn set_personal_chat<'a>(&self, py: Python<'a>, chat_id: Option<Chat>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.set_personal_chat(chat_id.map(Chat::key).as_deref()).await
+        })
+    }
+    #[pyo3(signature=(title,description="",message_auto_delete_time=0))]
+    fn create_channel<'a>(
+        &self,
+        py: Python<'a>,
+        title: String,
+        description: &str,
+        message_auto_delete_time: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let description = description.to_owned();
+        run(py, async move {
+            Ok(Dialog::from(
+                &c.create_channel(
+                    &title,
+                    &description,
+                    message_auto_delete_time,
+                    false,
+                    false,
+                    false,
+                )
+                .await?,
+            ))
+        })
+    }
+    #[pyo3(signature=(title,description="",message_auto_delete_time=0,is_forum=false,for_import=false))]
+    fn create_supergroup<'a>(
+        &self,
+        py: Python<'a>,
+        title: String,
+        description: &str,
+        message_auto_delete_time: i32,
+        is_forum: bool,
+        for_import: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let description = description.to_owned();
+        run(py, async move {
+            Ok(Dialog::from(
+                &c.create_channel(
+                    &title,
+                    &description,
+                    message_auto_delete_time,
+                    true,
+                    is_forum,
+                    for_import,
+                )
+                .await?,
+            ))
+        })
+    }
+    fn join_chat<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Dialog::from(&c.join_chat(&chat_id.key()).await?))
+        })
+    }
+    #[pyo3(signature=(chat_id,delete=false))]
+    fn leave_chat<'a>(&self, py: Python<'a>, chat_id: Chat, delete: bool) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.leave_chat(&chat_id.key(), delete).await },
+        )
+    }
+    fn delete_channel<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.delete_channel(&chat_id.key()).await })
+    }
+    fn delete_supergroup<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        self.delete_channel(py, chat_id)
+    }
+    fn delete_user_history<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        user_id: Chat,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.delete_user_history(&chat_id.key(), &user_id.key()).await
+        })
+    }
+    fn set_chat_member_tag<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        user_id: Chat,
+        tag: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.set_chat_member_tag(&chat_id.key(), &user_id.key(), &tag)
+                .await
+        })
+    }
+    fn delete_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.delete_forum_topic(&chat_id.key(), message_thread_id)
+                .await
+        })
+    }
+    #[pyo3(signature=(chat_id,title,icon_color=None,icon_emoji_id=None,send_as=None))]
+    fn create_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        title: String,
+        icon_color: Option<i32>,
+        icon_emoji_id: Option<i64>,
+        send_as: Option<Chat>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.create_forum_topic(
+                &chat_id.key(),
+                &title,
+                icon_color,
+                icon_emoji_id,
+                send_as.map(Chat::key).as_deref(),
+            )
+            .await?
+            .map(Message))
+        })
+    }
+    #[pyo3(signature=(chat_id,message_thread_id,name=None,icon_custom_emoji_id=None))]
+    fn edit_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: i32,
+        name: Option<String>,
+        icon_custom_emoji_id: Option<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.edit_forum_topic(
+                &chat_id.key(),
+                message_thread_id,
+                name.as_deref(),
+                icon_custom_emoji_id.map(|s| s.parse()).transpose()?,
+                None,
+                None,
+            )
+            .await?
+            .map(Message))
+        })
+    }
+    fn close_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.edit_forum_topic(
+                &chat_id.key(),
+                message_thread_id,
+                None,
+                None,
+                Some(true),
+                None,
+            )
+            .await?
+            .map(Message))
+        })
+    }
+    fn reopen_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.edit_forum_topic(
+                &chat_id.key(),
+                message_thread_id,
+                None,
+                None,
+                Some(false),
+                None,
+            )
+            .await?
+            .map(Message))
+        })
+    }
+    fn hide_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.edit_forum_topic(
+                &chat_id.key(),
+                message_thread_id,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .await?
+            .map(Message))
+        })
+    }
+    fn unhide_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.edit_forum_topic(
+                &chat_id.key(),
+                message_thread_id,
+                None,
+                None,
+                None,
+                Some(false),
+            )
+            .await?
+            .map(Message))
+        })
+    }
+    fn get_media_group<'a>(&self, py: Python<'a>, chat_id: Chat, message_id: i32) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.get_media_group(&chat_id.key(), message_id)
+                .await?
+                .into_iter()
+                .map(Message)
+                .collect::<Vec<_>>())
+        })
+    }
+    fn get_discussion_message<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(Message(
+                c.get_discussion_message(&chat_id.key(), message_id).await?,
+            ))
+        })
+    }
+    fn get_discussion_replies_count<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.get_discussion_replies_count(&chat_id.key(), message_id)
+                .await
+        })
+    }
+    fn get_chat_pinned_message<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(c.get_chat_pinned_message(&chat_id.key())
+                .await?
+                .map(Message))
+        })
+    }
+    fn get_callback_query_message<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_id: i32,
+        callback_query_id: i64,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            Ok(
+                c.get_callback_query_message(&chat_id.key(), message_id, callback_query_id)
+                    .await?
+                    .map(Message),
+            )
+        })
+    }
+    #[pyo3(signature=(chat_id,message_ids,force_read=true))]
+    fn view_messages<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_ids: MessageIds,
+        force_read: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.view_messages(&chat_id.key(), &message_ids.ids(), force_read)
+                .await
+        })
+    }
+    #[pyo3(signature=(chat_id,action,progress=0,message_thread_id=None))]
+    fn send_chat_action<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        action: String,
+        progress: i32,
+        message_thread_id: Option<i32>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.send_chat_action(&chat_id.key(), &action, progress, message_thread_id)
+                .await
+        })
+    }
+    #[pyo3(signature=(chat_id,limit=0))]
+    fn get_forum_topics<'a>(
+        slf: Py<Self>,
+        py: Python<'a>,
+        chat_id: Chat,
+        limit: usize,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        py.import("dzgram.types")?
+            .getattr("_topics")?
+            .call1((slf, chat_id.key(), limit))
+    }
+    fn _topic_page<'a>(
+        &self,
+        py: Python<'a>,
+        chat: Chat,
+        offset: (i32, i32, i32),
+        limit: usize,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            record(
+                c.forum_page(&chat.key(), None, "", offset, limit).await?,
+                None,
+            )
+        })
+    }
+    fn get_forum_topics_by_id<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        topic_ids: MessageIds,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            let single = matches!(topic_ids, MessageIds::One(_));
+            let mut topics = c
+                .forum_page(&chat_id.key(), Some(&topic_ids.ids()), "", (0, 0, 0), 100)
+                .await?;
+            if single {
+                topics = topics
+                    .get_mut(0)
+                    .map(serde_json::Value::take)
+                    .unwrap_or_default()
+            }
+            record(topics, None)
+        })
+    }
+    fn get_forum_topic<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_ids: MessageIds,
+    ) -> Awaitable<'a> {
+        self.get_forum_topics_by_id(py, chat_id, message_thread_ids)
+    }
+    fn get_forum_topic_icon_stickers<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { record(c.get_stickers(None).await?, None) })
+    }
+    fn get_stickers<'a>(&self, py: Python<'a>, short_name: String) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            record(c.get_stickers(Some(&short_name)).await?, None)
+        })
+    }
+    fn get_custom_emoji_stickers<'a>(
+        &self,
+        py: Python<'a>,
+        custom_emoji_ids: Vec<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            let ids = custom_emoji_ids
+                .iter()
+                .map(|s| s.parse::<i64>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            record(c.get_custom_emoji_stickers(&ids).await?, None)
+        })
+    }
+    fn get_message_effects<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { record(c.get_message_effects().await?, None) },
+        )
     }
     fn get_chat<'a>(&self, py: Python<'a>, chat: Chat) -> Awaitable<'a> {
         let c = self.0.clone();
@@ -1145,7 +1831,26 @@ impl Client {
             c.delete_messages(peer, &ids).await
         })
     }
-    fn invoke_raw<'a>(&self, py: Python<'a>, request: Vec<u8>) -> Awaitable<'a> {
+    fn resolve_peer<'a>(&self, py: Python<'a>, peer_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            raw_result(c.resolve_peer(&peer_id.key()).await?.input())
+        })
+    }
+    fn invoke<'a>(&self, py: Python<'a>, query: &Bound<'a, PyAny>) -> Awaitable<'a> {
+        let data = py
+            .import("dzgram.raw")?
+            .getattr("_encode")?
+            .call1((query, true))?;
+        let q = tl_input(data.extract::<&str>()?)?;
+        let c = self.0.clone();
+        run(py, async move { raw_result(c.invoke(&q).await?) })
+    }
+    fn invoke_raw<'a>(&self, py: Python<'a>, request: &[u8]) -> Awaitable<'a> {
+        if request.len() > 1 << 20 {
+            return Err(PyRuntimeError::new_err("TL request exceeds 1 MiB"));
+        }
+        let request = zeroize::Zeroizing::new(request.to_vec());
         let c = self.0.clone();
         run(py, async move {
             let bytes = c.invoke_raw(&request).await?;
@@ -1162,6 +1867,8 @@ impl Client {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(_tl_schema, module)?)?;
+    module.add_function(wrap_pyfunction!(_tl_write, module)?)?;
     module.add("LAYER", dzgram::telegram::tl::LAYER)?;
     module.add_class::<FileId>()?;
     module.add_class::<FileUniqueId>()?;

@@ -109,6 +109,19 @@ pub struct FileId {
 }
 
 impl FileId {
+    pub(crate) fn document(item: &serde_json::Value, file_type: i32) -> Result<Self> {
+        Ok(Self {
+            major: 4,
+            minor: 30,
+            file_type,
+            dc_id: i32::try_from(tl::num(&item["dc_id"])?)?,
+            media_id: Some(tl::num(&item["id"])?),
+            access_hash: tl::num(&item["access_hash"])?,
+            file_reference: tl::bytes(&item["file_reference"])?,
+            url: None,
+            location: Vec::new(),
+        })
+    }
     pub fn decode(value: &str) -> Result<Self> {
         let mut data = unpack(value)?;
         let major = data.pop().context("missing version")?;

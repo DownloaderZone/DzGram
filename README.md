@@ -97,8 +97,8 @@ if status is False:
 
 See the [generated Python API](docs/python.md) for signatures and defaults.
 For a migration inventory, run `python tools/legacy_coverage.py` in a clone
-with the legacy `dev` commit `98d1e80` available. The tool checks public
-method names on the old mixins. Version 3 is a partial port: for example,
+with the legacy `dev` commit `98d1e80` available. Add `--differences` for
+parameter names, kinds and defaults. Version 3 is a partial port: for example,
 `search_messages` returns an awaited list, `send_document` and `send_photo`
 accept local paths, and `download_media` requires an explicit destination.
 Check argument names and return types when migrating.
@@ -106,6 +106,14 @@ In `3.0.0a14`, chat settings and photo deletion return booleans even when
 Telegram supplies a service message. `export_chat_invite_link` revokes the
 previous primary link. Omitting `invite_link` in bulk approval or decline
 applies the action to all pending requests for that chat.
+
+`3.0.0a15` implements 118 of the 357 legacy method names, with 83 matching
+parameter lists. These figures exclude checks of return objects and behavior.
+`leave_chat` returns a boolean. `get_forum_topics` is an async iterator;
+topic creators and last messages expose summaries. Sticker and effect
+records expose file IDs and metadata. Use `dzgram.types.InputPhoneContact`
+for imports. Calls that modify chats, contacts or login sessions require
+the same care as actions in Telegram's own client.
 
 ```python
 async with await Client.open(api_id, api_hash, "user.dzsession") as app:
@@ -312,7 +320,10 @@ by 30 ms. Actual Telegram throughput also depends on routing and server limits.
 ## Sessions and compatibility
 
 - Omit the session path for in-memory storage. Persistent sessions use a
-  `.dzsession` file containing **unencrypted authorization keys**. Keep it in
+  `.dzsession` file containing **unencrypted authorization keys by default**.
+  To encrypt a new session, pass `session_key=` with 32 random bytes from
+  a secret manager on every open. See [session protection](docs/operations.md#sessions).
+  Keep the file in
   a private directory. Only one client may open the file at a time. `close()`
   saves peer and update state and releases the lock. It does not log out.
   Use `await app.flush_session()` to save a checkpoint without closing.
@@ -320,6 +331,16 @@ by 30 ms. Actual Telegram throughput also depends on routing and server limits.
   `.dzsession` files, Pyrogram SQLite sessions and session strings.
 - `dzgram.LAYER` matches the [Telegram schema](src/api.tl).
   `invoke_raw` takes a serialized TL function and returns raw response bytes.
+  `invoke` accepts `dzgram.raw.functions` objects. Raw functions use the
+  current account's permissions; only construct them from trusted code.
+  DzGram does not automatically replay arbitrary raw requests.
+
+```python
+from dzgram import raw
+
+users = await app.invoke(raw.functions.users.GetUsers(id=[raw.types.InputUserSelf()]))
+print(users[0].id)
+```
 - The client uses direct IPv4 TCP connections to production datacenters.
   Account update recovery uses `updates.getDifference`. Known channel gaps
   use `updates.getChannelDifference` when the client has a saved position

@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import inspect
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,107 @@ from dzgram import Client, FileId, FileUniqueId
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_raw_api(self):
+        from dzgram import raw
+        from dzgram.raw.functions.users import GetUsers
+        from dzgram.raw.types import InputUserSelf
+        self.assertEqual(GetUsers(id=[InputUserSelf()]).write(),
+                         bytes.fromhex("48a5910d15c4b51c010000003fb1c1f7"))
+        self.assertEqual(raw.functions.updates.GetState().write(), bytes.fromhex("2a88d4ed"))
+        self.assertEqual(raw._decode('{"_":"inputUser","user_id":9,"access_hash":3}').user_id, 9)
+        self.assertIsInstance(raw._decode('{"_":"user","id":1,"self":true}'), raw.types.User)
+        with self.assertRaises(TypeError):
+            GetUsers(id=[raw.types.InputPeerSelf()]).write()
+        with self.assertRaises(ValueError):
+            raw.functions.auth.ImportLoginToken(token=bytes(1 << 20)).write()
+        async with await Client.open(1, "hash") as app:
+            self.assertIsInstance(await app.resolve_peer("me"), raw.types.InputPeerSelf)
+            self.assertEqual((await app.resolve_peer(-1000000000007)).channel_id, 7)
+            with self.assertRaises(TypeError):
+                await app.invoke(InputUserSelf())
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            await app.invoke(raw.functions.updates.GetState())
+    def test_interpreter_exit_with_pending_update(self):
+        code = """
+import asyncio
+from dzgram import Client
+async def main():
+    app = await Client.open(1, "hash")
+    pending = app.next_message()
+    await asyncio.sleep(0)
+    pending.cancel()
+asyncio.run(main())
+"""
+        subprocess.run([sys.executable, "-I", "-c", code], timeout=20, check=True)
+
+    async def test_topic_iterator(self):
+        class Fixture:
+            async def _topic_page(self, chat, offset, size):
+                self.last = offset
+                return [dzgram.types.ForumTopic(message_thread_id=i, last_message=None)
+                        for i in (1, 2)]
+        fixture = Fixture()
+        topics = [t.id async for t in dzgram.types._topics(fixture, -1, 0)]
+        self.assertEqual(topics, [1, 2])
+        self.assertEqual(fixture.last, (0, 0, 2))
+        async with await Client.open(1, "hash") as app:
+            self.assertTrue(inspect.isasyncgen(app.get_forum_topics(-1)))
+            for call in (app.get_stickers(""), app.get_forum_topic(-1, 0),
+                         app.get_custom_emoji_stickers([]), app.get_forum_topics_by_id(-1, [])):
+                with self.assertRaises(RuntimeError):
+                    await call
+
+    async def test_contacts_and_chats(self):
+        contact = dzgram.types.InputPhoneContact("123", "Name")
+        self.assertEqual(contact.phone, "+123")
+        async with await Client.open(1, "hash") as app:
+            for call in (app.import_contacts([contact, contact]), app.add_contact("me", ""),
+                         app.delete_contacts([]), app.import_card([]), app.import_no_paid_messages_token(1, ""),
+                         app.search_chats(""), app.create_channel(""), app.create_supergroup("x", "", -1),
+                         app.join_chat("t.me/+"), app.delete_channel(-1), app.delete_supergroup(1),
+                         app.set_personal_chat("me"), app.get_chat_members_count(1),
+                         app.edit_forum_topic(-5, 1), app.hide_forum_topic(-1, 0),
+                         app.create_forum_topic(-5, ""), app.get_media_group(1, -1),
+                         app.view_messages(-5, 0), app.view_messages(-5, []),
+                         app.send_chat_action(1, "bad"), app.get_discussion_message(1, 0)):
+                with self.assertRaises(RuntimeError):
+                    await call
+
+    def test_contact_and_session_records(self):
+        from dzgram.types import _decode
+        result = _decode('{"_":"contacts.importedContacts","users":[],"imported":'
+                         '[{"_":"importedContact","user_id":19,"client_id":1}],'
+                         '"popular_invites":[],"retry_contacts":[2]}', None)
+        self.assertEqual(result.imported[0].user_id, 19)
+        self.assertEqual(result.retry_contacts, [2])
+        token = _decode('{"_":"exportedNoPaidMessagesToken","token":"private","url":"link","expires":1}', None)
+        self.assertNotIn("private", repr(token))
+        self.assertEqual(token.expires.timestamp(), 1)
+        sessions = _decode('{"_":"account.authorizations","authorization_ttl_days":90,"authorizations":[]}', None)
+        self.assertEqual(sessions.inactive_session_ttl_days, 90)
+
+    async def test_session_encryption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private.dzsession"
+            key = bytes(range(32))
+            with self.assertRaises(ValueError):
+                await Client.open(1, "hash", path, session_key=b"short")
+            async with await Client.open(1, "hash", path, session_key=key) as app:
+                await app.flush_session()
+                first = path.read_bytes()
+            saved = path.read_bytes()
+            self.assertNotEqual(saved, first)
+            for wrong in (None, bytes(32)):
+                with self.assertRaises(RuntimeError):
+                    await Client.open(1, "hash", path, session_key=wrong)
+                self.assertEqual(path.read_bytes(), saved)
+            async with await Client.open(1, "hash", path, session_key=key):
+                pass
+            plain = Path(tmp) / "plain.dzsession"
+            async with await Client.open(1, "hash", plain):
+                pass
+            with self.assertRaises(RuntimeError):
+                await Client.open(1, "hash", plain, session_key=key)
     async def test_bot_validation(self):
         async with await Client.open(1, "hash") as app:
             for call in (app.answer_callback_query("bad"),
@@ -161,6 +263,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             await client.send_message(0, "hi")
         with self.assertRaisesRegex(RuntimeError, "aligned"):
             await client.invoke_raw(b"bad")
+        with self.assertRaisesRegex(RuntimeError, "1 MiB"):
+            await client.invoke_raw(bytes((1 << 20) + 4))
         self.assertEqual(await client.get_dialogs(0), [])
         self.assertEqual(await client.get_chat_history("me", 0), [])
         pending = client.next_message()

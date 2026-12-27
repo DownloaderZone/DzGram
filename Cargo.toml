@@ -6,7 +6,7 @@ resolver = "3"
 
 [package]
 name = "dzgram"
-version = "3.0.0-alpha.14"
+version = "3.0.0-alpha.15"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 description = "Asynchronous Telegram MTProto client for DzGram"
@@ -18,6 +18,7 @@ include = ["src/**", "examples/*.rs", "tests/native.rs", "README.md", "COPYING",
 anyhow = "1"
 base64 = "0.23"
 bytes = "1"
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 crypto-bigint = { version = "0.7.12", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
 num-prime = { path = "vendor/num-prime-0.7.0", default-features = false }

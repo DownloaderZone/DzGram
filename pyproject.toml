@@ -1,10 +1,10 @@
 [build-system]
-requires = ["maturin>=1.9,<2"]
+requires = ["maturin==1.17.1"]
 build-backend = "maturin"
 
 [project]
 name = "dzgram"
-version = "3.0.0a14"
+version = "3.0.0a15"
 description = "Async Telegram MTProto client powered by Rust"
 requires-python = ">=3.10"
 readme = "README.md"

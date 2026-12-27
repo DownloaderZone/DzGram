@@ -26,13 +26,15 @@ impl PeerId {
         }
     }
     pub(crate) fn parse(v: &V) -> Option<Self> {
+        let positive = |field: &str| v[field].as_i64().filter(|id| *id > 0);
+        let group = |field: &str| positive(field).filter(|id| *id < CHANNEL).map(|id| -id);
         let id = match kind(v) {
-            "peerUser" => v["user_id"].as_i64()?,
-            "peerChat" => v["chat_id"].as_i64()?.checked_neg()?,
-            "peerChannel" => (-CHANNEL).checked_sub(v["channel_id"].as_i64()?)?,
-            "user" | "userEmpty" => v["id"].as_i64()?,
-            "chat" | "chatForbidden" | "chatEmpty" => v["id"].as_i64()?.checked_neg()?,
-            "channel" | "channelForbidden" => (-CHANNEL).checked_sub(v["id"].as_i64()?)?,
+            "peerUser" => positive("user_id")?,
+            "peerChat" => group("chat_id")?,
+            "peerChannel" => (-CHANNEL).checked_sub(positive("channel_id")?)?,
+            "user" | "userEmpty" => positive("id")?,
+            "chat" | "chatForbidden" | "chatEmpty" => group("id")?,
+            "channel" | "channelForbidden" => (-CHANNEL).checked_sub(positive("id")?)?,
             _ => return None,
         };
         (id != i64::MIN && id != 0).then_some(Self(id))
@@ -51,7 +53,7 @@ pub struct PeerRef {
     hash: i64,
 }
 impl PeerRef {
-    pub(crate) fn input(self) -> V {
+    pub fn input(self) -> V {
         match self.id.0 {
             0 => json!({"_":"inputPeerSelf"}),
             i if i < -CHANNEL => {
@@ -126,7 +128,7 @@ struct Inner {
 pub struct Client(Arc<Inner>);
 impl Client {
     /// Open a session with 16 requests per transfer. `None` keeps state in memory.
-    /// A `.dzsession` file stores unencrypted authorization keys; keep it private.
+    /// This default stores unencrypted keys. See [`Self::open_with_session_key`].
     pub async fn open(api_id: i32, api_hash: String, path: Option<PathBuf>) -> Result<Self> {
         Self::open_with_window(api_id, api_hash, path, 16).await
     }
@@ -148,6 +150,26 @@ impl Client {
         transfer_window: usize,
         media_connections: usize,
     ) -> Result<Self> {
+        Self::open_with_session_key(
+            api_id,
+            api_hash,
+            path,
+            transfer_window,
+            media_connections,
+            None,
+        )
+        .await
+    }
+    /// A supplied random key requires authenticated encryption on every read and write.
+    pub async fn open_with_session_key(
+        api_id: i32,
+        api_hash: String,
+        path: Option<PathBuf>,
+        transfer_window: usize,
+        media_connections: usize,
+        session_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    ) -> Result<Self> {
+        let api_hash = zeroize::Zeroizing::new(api_hash);
         ensure!(
             (1..=8).contains(&media_connections),
             "media_connections must be between 1 and 8"
@@ -160,11 +182,13 @@ impl Client {
             api_id > 0 && !api_hash.trim().is_empty(),
             "invalid API credentials"
         );
-        let store = Arc::new(tokio::task::spawn_blocking(move || Store::open(path)).await??);
+        let store = Arc::new(
+            tokio::task::spawn_blocking(move || Store::open_with_key(path, session_key)).await??,
+        );
         let (tx, rx) = mpsc::channel(1024);
         Ok(Self(Arc::new(Inner {
             api: api_id,
-            hash: zeroize::Zeroizing::new(api_hash),
+            hash: api_hash,
             store,
             transfers: Semaphore::new(4),
             transfer_window,
@@ -210,6 +234,7 @@ impl Client {
         }
         self.0.links.lock().unwrap().clear();
         self.0.media.lock().unwrap().clear();
+        *self.0.login.lock().await = Login::Idle;
         let store = self.0.store.clone();
         tokio::task::spawn_blocking(move || store.save(true)).await??;
         failure.map_or(Ok(()), Err)
@@ -291,7 +316,7 @@ impl Client {
     }
     pub(crate) async fn rpc_at(&self, dc: i32, query: &V) -> Result<V> {
         let body = crate::tl::request(query)?;
-        let response = decode(&self.link(dc)?.invoke(body).await?)?;
+        let response = decode_reply(&self.link(dc)?.invoke(body).await?, kind(query))?;
         self.remember(&response);
         Ok(response)
     }
@@ -300,13 +325,13 @@ impl Client {
     pub async fn invoke(&self, query: &V) -> Result<V> {
         self.rpc_at(self.home(), query).await
     }
-    fn remember(&self, v: &V) {
+    pub(crate) fn remember(&self, v: &V) {
         let mut data = self.0.store.data.lock().unwrap();
         for dialog in list(&v["dialogs"]) {
             if let (Some(id), Some(pts)) = (
                 dialog["peer"]["channel_id"].as_i64(),
                 dialog["pts"].as_i64().and_then(|p| i32::try_from(p).ok()),
-            ) && id > 0
+            ) && (1..=i64::MAX - CHANNEL).contains(&id)
                 && pts > 0
             {
                 data.channel_pts.entry(id).or_insert(pts);
@@ -396,7 +421,7 @@ impl Client {
             json!({"_":"inputUser","user_id":peer.id.0,"access_hash":peer.hash})
         })
     }
-    fn peers(values: &V) -> Result<Vec<Peer>> {
+    pub(crate) fn peers(values: &V) -> Result<Vec<Peer>> {
         values
             .as_array()
             .context("expected peers")?
@@ -493,13 +518,47 @@ impl Client {
         Ok(kind(&r) == "user")
     }
     pub async fn set_blocked(&self, user: &str, blocked: bool) -> Result<bool> {
+        self.set_blocked_scope(user, blocked, false).await
+    }
+    pub async fn set_blocked_scope(
+        &self,
+        user: &str,
+        blocked: bool,
+        stories: bool,
+    ) -> Result<bool> {
         let peer = self.resolve_peer(user).await?;
         ensure!(peer.id.0 > 0, "expected a user");
-        Ok(self.invoke(&json!({"_":if blocked{"contacts.block"}else{"contacts.unblock"},"id":peer.input()})).await?==true)
+        Ok(self.invoke(&json!({"_":if blocked{"contacts.block"}else{"contacts.unblock"},"id":peer.input(),"my_stories_from":stories.then_some(true)})).await?==true)
     }
     pub async fn get_password_hint(&self) -> Result<Option<String>> {
         let r = self.invoke(&json!({"_":"account.getPassword"})).await?;
         Ok(r["hint"].as_str().map(str::to_owned))
+    }
+    pub async fn get_active_sessions(&self) -> Result<V> {
+        let r = self
+            .invoke(&json!({"_":"account.getAuthorizations"}))
+            .await?;
+        ensure!(
+            kind(&r) == "account.authorizations",
+            "unexpected session response"
+        );
+        Ok(r)
+    }
+    pub async fn accept_terms_of_service(&self, id: &str) -> Result<bool> {
+        ensure!(!id.trim().is_empty(), "missing terms ID");
+        self.invoke(&json!({"_":"help.acceptTermsOfService","id":{"_":"dataJSON","data":id}}))
+            .await?
+            .as_bool()
+            .context("expected Telegram Bool")
+    }
+    pub async fn send_recovery_code(&self) -> Result<String> {
+        let r = self
+            .invoke(&json!({"_":"auth.requestPasswordRecovery"}))
+            .await?;
+        Ok(r["email_pattern"]
+            .as_str()
+            .context("missing recovery address")?
+            .to_owned())
     }
     pub async fn get_dialogs(&self, limit: usize) -> Result<Vec<Peer>> {
         let mut result = vec![];
@@ -1033,6 +1092,211 @@ mod tests {
     use super::*;
     use crate::InputMessage;
     use crate::TelegramError::{Disconnected, Rpc, Transport};
+    #[tokio::test]
+    async fn contacts_and_session_records() -> Result<()> {
+        let app = Client::open(1, "hash".into(), None).await?;
+        let link = Link::fixture(|q| {
+            let user = json!({"_":"user","id":7,"first_name":"Example","access_hash":35});
+            Ok(match kind(&q) {
+                "contacts.importCard" => user,
+                "contacts.addContact" | "contacts.deleteContacts" => {
+                    if kind(&q) == "contacts.addContact" {
+                        assert_eq!(q["id"]["access_hash"], 35);
+                        assert!(q["add_phone_privacy_exception"].is_null());
+                    } else {
+                        assert_eq!(q["id"][0]["user_id"], 7)
+                    }
+                    json!({"_":"updates","chats":[],"users":[user],"updates":[{"_":"updateUser","user_id":7}],"date":1,"seq":1})
+                }
+                "contacts.importContacts" => {
+                    assert_eq!(q["contacts"][0]["phone"], "+123");
+                    json!({"_":"contacts.importedContacts","users":[user],"imported":[{"_":"importedContact","user_id":7,"client_id":12}],"popular_invites":[],"retry_contacts":[13]})
+                }
+                "contacts.exportNoPaidMessagesToken" => {
+                    assert_eq!(q["temporary"], true);
+                    assert!(q["revoke"].is_null());
+                    json!({"_":"exportedNoPaidMessagesToken","token":"test","url":"example","expires":7})
+                }
+                "contacts.importNoPaidMessagesToken" => user,
+                "account.getAuthorizations" => {
+                    json!({"_":"account.authorizations","authorization_ttl_days":90,"authorizations":[]})
+                }
+                "help.acceptTermsOfService" => json!({"_":"boolTrue"}),
+                "auth.requestPasswordRecovery" => {
+                    json!({"_":"auth.passwordRecovery","email_pattern":"x***"})
+                }
+                other => bail!("unexpected {other}"),
+            })
+        });
+        app.0.links.lock().unwrap().insert(2, Arc::new(link));
+        assert_eq!(app.import_card(&[1, 2]).await?.id(), PeerId(7));
+        assert_eq!(
+            app.add_contact("7", "Example", "", "", false).await?.id(),
+            PeerId(7)
+        );
+        let contact = crate::PhoneContact {
+            client_id: 12,
+            phone: "+123".into(),
+            first_name: "Example".into(),
+            last_name: String::new(),
+        };
+        assert_eq!(
+            app.import_contacts(&[contact]).await?["retry_contacts"][0],
+            13
+        );
+        assert_eq!(
+            app.delete_contacts(&["7".into()]).await?.unwrap()[0].id(),
+            PeerId(7)
+        );
+        assert_eq!(
+            app.export_no_paid_messages_token(false, true).await?["expires"],
+            7
+        );
+        assert_eq!(
+            app.import_no_paid_messages_token("7", "test").await?.id(),
+            PeerId(7)
+        );
+        assert_eq!(
+            app.get_active_sessions().await?["authorization_ttl_days"],
+            90
+        );
+        assert!(app.accept_terms_of_service("terms").await?);
+        assert_eq!(app.send_recovery_code().await?, "x***");
+        app.close().await
+    }
+    #[tokio::test]
+    async fn topics_membership_and_media_groups() -> Result<()> {
+        let app = Client::open(1, "hash".into(), None).await?;
+        let link = Link::fixture(|q| {
+            let peer = json!({"_":"peerChannel","channel_id":7});
+            let group = json!({"_":"channelForbidden","id":7,"access_hash":41,"title":"Group"});
+            let updates =
+                json!({"_":"updates","updates":[],"users":[],"chats":[group],"seq":1,"date":1});
+            let message = |id: i32, g: i64| json!({"_":"message","id":id,"date":1,"peer_id":peer,"message":"text","grouped_id":g});
+            Ok(match kind(&q) {
+                "contacts.search" => {
+                    json!({"_":"contacts.found","my_results":[],"results":[peer],"chats":[group],"users":[]})
+                }
+                "channels.getSendAs" => {
+                    json!({"_":"channels.sendAsPeers","peers":[{"_":"sendAsPeer","peer":peer}],"chats":[group],"users":[]})
+                }
+                "channels.getAdminedPublicChannels" => {
+                    json!({"_":"messages.chats","chats":[group]})
+                }
+                "channels.createChannel" => {
+                    assert_eq!(q["forum"], true);
+                    assert!(q["broadcast"].is_null());
+                    updates
+                }
+                "channels.joinChannel" | "messages.importChatInvite" => {
+                    json!({"_":"messages.chatInviteJoinResultOk","updates":updates})
+                }
+                "channels.leaveChannel"
+                | "channels.deleteChannel"
+                | "messages.editChatParticipantRank" => updates,
+                "channels.deleteParticipantHistory" | "messages.deleteTopicHistory" => {
+                    json!({"_":"messages.affectedHistory","pts":7,"pts_count":2,"offset":0})
+                }
+                "messages.createForumTopic" => updates,
+                "messages.editForumTopic" => {
+                    assert_eq!(q["closed"], false);
+                    assert!(q["hidden"].is_null());
+                    json!({"_":"updateShort","date":1,"update":{"_":"updateNewChannelMessage","pts":1,"pts_count":1,"message":{"_":"messageService","peer_id":peer,"id":25,"date":1,"action":{"_":"messageActionTopicEdit","closed":false}}}})
+                }
+                "messages.getForumTopics" | "messages.getForumTopicsByID" => {
+                    json!({"_":"messages.forumTopics","count":1,"topics":[{"_":"forumTopic","id":5,"date":1,"peer":peer,"title":"News","icon_color":5,"top_message":3,"read_inbox_max_id":1,"read_outbox_max_id":1,"unread_count":1,"unread_mentions_count":0,"unread_reactions_count":0,"unread_poll_votes_count":0,"from_id":peer,"notify_settings":{"_":"peerNotifySettings"}}],"messages":[message(3,9)],"chats":[group],"users":[],"pts":1})
+                }
+                "channels.getMessages" | "messages.search" | "messages.getReplies" => {
+                    json!({"_":"messages.messages","messages":[message(3,9),message(1,7),message(2,9)],"topics":[],"users":[],"chats":[group]})
+                }
+                "messages.getDiscussionMessage" => {
+                    json!({"_":"messages.discussionMessage","messages":[message(3,9)],"unread_count":1,"users":[],"chats":[group]})
+                }
+                "messages.getMessagesViews" => {
+                    json!({"_":"messages.messageViews","views":[],"users":[],"chats":[]})
+                }
+                "messages.setTyping" | "account.updatePersonalChannel" => json!({"_":"boolTrue"}),
+                "messages.getAvailableEffects" => {
+                    json!({"_":"messages.availableEffects","hash":1,"effects":[{"_":"availableEffect","id":8,"emoticon":"!","effect_sticker_id":1}],"documents":[{"_":"document","id":1,"access_hash":3,"file_reference":"","date":1,"mime_type":"image/webp","size":9,"dc_id":2,"attributes":[]}]})
+                }
+                other => bail!("unexpected {other}"),
+            })
+        });
+        app.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let chat = "-1000000000007";
+        assert_eq!(
+            app.search_chats("name", 5, false).await?[0].name(),
+            Some("Group")
+        );
+        assert_eq!(app.get_send_as_chats(chat, false, false).await?.len(), 1);
+        assert_eq!(
+            app.get_created_chats(false, false, false, false)
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.create_channel("Group", "", 0, true, true, false)
+                .await?
+                .name(),
+            Some("Group")
+        );
+        for target in [chat, "https://t.me/+token"] {
+            assert_eq!(app.join_chat(target).await?.name(), Some("Group"))
+        }
+        assert!(app.set_personal_chat(Some(chat)).await?);
+        assert!(app.set_chat_member_tag(chat, "3", "mod").await?);
+        assert!(
+            app.create_forum_topic(chat, "New", None, None, None)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            app.edit_forum_topic(chat, 5, None, None, Some(false), None)
+                .await?
+                .unwrap()
+                .id(),
+            25
+        );
+        for ids in [None, Some(&[5][..])] {
+            let page = app.forum_page(chat, ids, "", (0, 0, 0), 10).await?;
+            assert_eq!(page[0]["name"], "News");
+            assert_eq!(page[0]["last_message"]["id"], 3);
+        }
+        assert_eq!(
+            app.get_media_group(chat, 2)
+                .await?
+                .iter()
+                .map(crate::Message::id)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(app.get_chat_pinned_message(chat).await?.unwrap().id(), 3);
+        assert_eq!(
+            app.get_callback_query_message(chat, 3, 8)
+                .await?
+                .unwrap()
+                .id(),
+            3
+        );
+        assert_eq!(app.get_discussion_message(chat, 2).await?.id(), 3);
+        assert_eq!(app.get_discussion_replies_count(chat, 2).await?, 3);
+        assert!(app.view_messages(chat, &[3], true).await?);
+        assert!(app.send_chat_action(chat, "typing", 0, None).await?);
+        let effects = app.get_message_effects().await?;
+        assert_eq!(
+            crate::file_id::FileId::decode(
+                effects[0]["effect_animation"]["file_id"].as_str().unwrap()
+            )?
+            .media_id,
+            Some(1)
+        );
+        assert_eq!(app.delete_forum_topic(chat, 5).await?, 2);
+        assert!(app.delete_user_history(chat, "3").await?);
+        assert!(app.leave_chat(chat, false).await?);
+        assert!(app.delete_channel(chat).await?);
+        app.close().await
+    }
     #[tokio::test]
     async fn bot_profile_changes_only_requested_field() -> Result<()> {
         let app = Client::open(1, "hash".into(), None).await?;

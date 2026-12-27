@@ -8,9 +8,28 @@ reconstruction of expired history are outside this release.
 ## Sessions
 
 Keep the session and its lock in a private local directory on persistent
-storage. Allow one process per session. The JSON contains unencrypted
+storage. Allow one process per session. By default the JSON contains unencrypted
 authorization keys. Exclude it from logs, crash reports and build artifacts.
 Revoke exposed sessions from Telegram's Devices screen.
+
+For an encrypted session, generate a random 32-byte key once (for example,
+`secrets.token_bytes(32)`), store it separately in your secret manager and
+supply those same bytes on every open:
+
+```python
+async with await Client.open(api_id, api_hash, "private.dzsession",
+                             session_key=key_from_secret_manager) as app:
+    await app.flush_session()
+```
+
+Rust callers use `Client::open_with_session_key`. The entire JSON payload is
+protected with XChaCha20-Poly1305 and a fresh 24-byte nonce per save. A
+missing or incorrect key, truncated file, or plaintext file opened with a key
+fails before login. There is no automatic downgrade or conversion. To move
+from plaintext, sign in using a fresh encrypted path, then revoke the old
+session in Telegram and retire its backups. A lost key requires a new login.
+Encryption does not prevent deletion, replacement by an older valid backup,
+or access by a compromised process. Use a distinct key per session.
 
 Session and lock paths must be regular files. Session JSON is limited to
 64 MiB. On Unix, restrict existing sessions with `chmod 600` before opening

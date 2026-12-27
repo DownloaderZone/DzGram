@@ -219,6 +219,153 @@ fn new_messages(v: &V) -> impl Iterator<Item = &V> {
         .map(|u| &u["message"])
 }
 impl Client {
+    pub async fn get_media_group(&self, chat: &str, id: i32) -> Result<Vec<Message>> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?;
+        let ids = ((id - 9).max(1)..=id.saturating_add(9)).collect::<Vec<_>>();
+        let messages = self.get_messages_by_id(peer, &ids).await?;
+        let group = messages
+            .iter()
+            .flatten()
+            .find(|m| m.id() == id)
+            .and_then(|m| m.value["grouped_id"].as_i64())
+            .context("message is not in a media group")?;
+        Ok(messages
+            .into_iter()
+            .flatten()
+            .filter(|m| m.value["grouped_id"] == group)
+            .collect())
+    }
+    pub async fn get_discussion_message(&self, chat: &str, id: i32) -> Result<Message> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?.input();
+        let r = self
+            .invoke(&json!({"_":"messages.getDiscussionMessage","peer":peer,"msg_id":id}))
+            .await?;
+        Message::parse(self, &r["messages"][0]).context("discussion unavailable")
+    }
+    pub async fn get_discussion_replies_count(&self, chat: &str, id: i32) -> Result<usize> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?.input();
+        let r=self.invoke(&json!({"_":"messages.getReplies","peer":peer,"msg_id":id,"offset_id":0,"offset_date":0,"add_offset":0,"limit":1,"max_id":0,"min_id":0,"hash":0})).await?;
+        count(&r, "messages")
+    }
+    pub async fn get_chat_pinned_message(&self, chat: &str) -> Result<Option<Message>> {
+        let peer = self.resolve_peer(chat).await?;
+        let mut q = history_query(peer.input(), Some(""), 0, 1);
+        q["filter"] = json!({"_":"inputMessagesFilterPinned"});
+        let r = self.invoke(&q).await?;
+        Ok(Message::parse(self, &r["messages"][0]))
+    }
+    pub async fn get_callback_query_message(
+        &self,
+        chat: &str,
+        id: i32,
+        query_id: i64,
+    ) -> Result<Option<Message>> {
+        ensure!(id > 0, "invalid message ID");
+        let peer = self.resolve_peer(chat).await?;
+        let input = json!([{"_":"inputMessageCallbackQuery","id":id,"query_id":query_id}]);
+        let r = self
+            .invoke(&if peer.id.0 < -CHANNEL {
+                json!({"_":"channels.getMessages","channel":peer.channel(),"id":input})
+            } else {
+                json!({"_":"messages.getMessages","id":input})
+            })
+            .await?;
+        let dest = if peer.id.0 == 0 {
+            self.me()
+        } else {
+            Some(peer.id)
+        };
+        Ok(
+            Message::parse(self, &r["messages"][0])
+                .filter(|m| Some(m.peer) == dest && m.id() == id),
+        )
+    }
+    pub async fn view_messages(&self, chat: &str, ids: &[i32], force: bool) -> Result<bool> {
+        ensure!(
+            (1..=100).contains(&ids.len()) && ids.iter().all(|id| *id > 0),
+            "expected 1 to 100 positive IDs"
+        );
+        let peer = self.resolve_peer(chat).await?.input();
+        let r = self
+            .invoke(
+                &json!({"_":"messages.getMessagesViews","peer":peer,"id":ids,"increment":force}),
+            )
+            .await?;
+        Ok(kind(&r) == "messages.messageViews")
+    }
+    pub async fn send_chat_action(
+        &self,
+        chat: &str,
+        action: &str,
+        progress: i32,
+        thread: Option<i32>,
+    ) -> Result<bool> {
+        ensure!(
+            (0..=100).contains(&progress) && thread.is_none_or(|v| v > 0),
+            "invalid progress or thread ID"
+        );
+        let action = match action.to_ascii_lowercase().as_str() {
+            "typing" => "sendMessageTypingAction",
+            "cancel" => "sendMessageCancelAction",
+            "record_video" => "sendMessageRecordVideoAction",
+            "upload_video" => "sendMessageUploadVideoAction",
+            "record_audio" | "record_voice" => "sendMessageRecordAudioAction",
+            "upload_audio" | "upload_voice" => "sendMessageUploadAudioAction",
+            "upload_photo" => "sendMessageUploadPhotoAction",
+            "upload_document" => "sendMessageUploadDocumentAction",
+            "find_location" | "location" => "sendMessageGeoLocationAction",
+            "choose_contact" => "sendMessageChooseContactAction",
+            "playing" | "playing_game" => "sendMessageGamePlayAction",
+            "record_video_note" => "sendMessageRecordRoundAction",
+            "upload_video_note" => "sendMessageUploadRoundAction",
+            "choose_sticker" => "sendMessageChooseStickerAction",
+            _ => anyhow::bail!("unknown chat action"),
+        };
+        let peer = self.resolve_peer(chat).await?.input();
+        Ok(self.invoke(&json!({"_":"messages.setTyping","peer":peer,"top_msg_id":thread,"action":{"_":action,"progress":progress}})).await?==true)
+    }
+    pub async fn create_forum_topic(
+        &self,
+        chat: &str,
+        title: &str,
+        color: Option<i32>,
+        emoji: Option<i64>,
+        send_as: Option<&str>,
+    ) -> Result<Option<Message>> {
+        ensure!(!title.trim().is_empty(), "empty topic title");
+        let peer = self.resolve_peer(chat).await?.input();
+        let sender = match send_as {
+            Some(id) => Some(self.resolve_peer(id).await?.input()),
+            None => None,
+        };
+        let r=self.invoke(&json!({"_":"messages.createForumTopic","peer":peer,"title":title,"icon_color":color,"icon_emoji_id":emoji,"send_as":sender,"random_id":random_id()})).await?;
+        Ok(new_messages(&r)
+            .filter(|m| kind(&m["action"]) == "messageActionTopicCreate")
+            .find_map(|m| Message::parse(self, m)))
+    }
+    pub async fn edit_forum_topic(
+        &self,
+        chat: &str,
+        thread: i32,
+        name: Option<&str>,
+        emoji: Option<i64>,
+        closed: Option<bool>,
+        hidden: Option<bool>,
+    ) -> Result<Option<Message>> {
+        ensure!(
+            thread > 0
+                && (name.is_some() || emoji.is_some() || closed.is_some() || hidden.is_some()),
+            "invalid topic edit"
+        );
+        let peer = self.resolve_peer(chat).await?.input();
+        let r=self.invoke(&json!({"_":"messages.editForumTopic","peer":peer,"topic_id":thread,"title":name,"icon_emoji_id":emoji,"closed":closed,"hidden":hidden})).await?;
+        Ok(new_messages(&r)
+            .filter(|m| kind(&m["action"]) == "messageActionTopicEdit")
+            .find_map(|m| Message::parse(self, m)))
+    }
     /// Number of dialogs reported by Telegram, including pinned dialogs.
     pub async fn get_dialogs_count(&self) -> Result<usize> {
         let result=self.invoke(&json!({"_":"messages.getDialogs","offset_peer":{"_":"inputPeerEmpty"},"offset_date":0,"offset_id":0,"limit":1,"hash":0})).await?;

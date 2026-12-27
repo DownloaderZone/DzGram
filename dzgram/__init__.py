@@ -5,10 +5,11 @@ from pkgutil import extend_path
 __path__ = extend_path(__path__, __name__)
 
 from ._native import LAYER, Client, Dialog, FileId, FileUniqueId, Message, User
+from . import types
 
 NativeClient = Client
-__version__ = "3.0.0a14"
+__version__ = "3.0.0a15"
 __all__ = [
     "Client", "NativeClient", "Dialog", "FileId", "FileUniqueId", "Message",
-    "User", "LAYER", "__version__",
+    "User", "LAYER", "__version__", "types",
 ]

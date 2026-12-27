@@ -3,6 +3,187 @@ use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 
 impl Client {
+    fn listed_chats(r: &Value, field: &str) -> Result<Vec<crate::Peer>> {
+        let mut all = Self::peers(&r["users"])?;
+        all.extend(Self::peers(&r["chats"])?);
+        let map = all
+            .into_iter()
+            .map(|p| (p.id(), p))
+            .collect::<std::collections::HashMap<_, _>>();
+        r[field]
+            .as_array()
+            .context("missing peer order")?
+            .iter()
+            .map(|item| {
+                let id = crate::PeerId::parse(item.get("peer").unwrap_or(item))
+                    .context("invalid listed peer")?;
+                map.get(&id).cloned().context("listed peer missing")
+            })
+            .collect()
+    }
+    pub async fn search_chats(
+        &self,
+        query: &str,
+        limit: i32,
+        personal: bool,
+    ) -> Result<Vec<crate::Peer>> {
+        ensure!(
+            !query.trim().is_empty() && (1..=100).contains(&limit),
+            "invalid chat search"
+        );
+        let r = self
+            .invoke(&json!({"_":"contacts.search","q":query,"limit":limit}))
+            .await?;
+        Self::listed_chats(&r, if personal { "my_results" } else { "results" })
+    }
+    pub async fn get_send_as_chats(
+        &self,
+        chat: &str,
+        paid: bool,
+        stories: bool,
+    ) -> Result<Vec<crate::Peer>> {
+        let peer = self.resolve_peer(chat).await?.input();
+        let r=self.invoke(&json!({"_":"channels.getSendAs","peer":peer,"for_paid_reactions":paid.then_some(true),"for_live_stories":stories.then_some(true)})).await?;
+        Self::listed_chats(&r, "peers")
+    }
+    pub async fn get_created_chats(
+        &self,
+        inactive: bool,
+        by_location: bool,
+        check_limit: bool,
+        personal: bool,
+    ) -> Result<Vec<crate::Peer>> {
+        let query = if inactive {
+            json!({"_":"channels.getInactiveChannels"})
+        } else {
+            json!({"_":"channels.getAdminedPublicChannels","by_location":by_location.then_some(true),"check_limit":check_limit.then_some(true),"for_personal":personal.then_some(true)})
+        };
+        Self::peers(&self.invoke(&query).await?["chats"])
+    }
+    pub async fn get_chat_members_count(&self, chat: &str) -> Result<u32> {
+        let peer = self.group_ref(chat).await?;
+        let n = if peer.id.0 < -CHANNEL {
+            self.invoke(&json!({"_":"channels.getFullChannel","channel":peer.channel()}))
+                .await?["full_chat"]["participants_count"]
+                .as_u64()
+        } else {
+            let r = self
+                .invoke(&json!({"_":"messages.getFullChat","chat_id":-peer.id.0}))
+                .await?;
+            crate::tl::list(&r["chats"])
+                .iter()
+                .find(|c| c["id"] == -peer.id.0)
+                .and_then(|c| c["participants_count"].as_u64())
+        };
+        Ok(u32::try_from(n.context("participant count unavailable")?)?)
+    }
+    pub async fn set_personal_chat(&self, chat: Option<&str>) -> Result<bool> {
+        let channel = if let Some(chat) = chat {
+            let peer = self.group_ref(chat).await?;
+            ensure!(peer.id.0 < -CHANNEL, "expected a channel");
+            peer.channel()
+        } else {
+            json!({"_":"inputChannelEmpty"})
+        };
+        self.chat_bool(json!({"_":"account.updatePersonalChannel","channel":channel}))
+            .await
+    }
+    pub async fn create_channel(
+        &self,
+        title: &str,
+        description: &str,
+        ttl: i32,
+        group: bool,
+        forum: bool,
+        import: bool,
+    ) -> Result<crate::Peer> {
+        ensure!(
+            !title.trim().is_empty() && ttl >= 0 && (group || !(forum || import)),
+            "invalid channel settings"
+        );
+        let r=self.invoke(&json!({"_":"channels.createChannel","title":title,"about":description,"ttl_period":(ttl>0).then_some(ttl),"broadcast":(!group).then_some(true),"megagroup":group.then_some(true),"forum":forum.then_some(true),"for_import":import.then_some(true)})).await?;
+        Self::peers(&r["chats"])?
+            .into_iter()
+            .find(|p| p.id().0 < -CHANNEL)
+            .context("missing created channel")
+    }
+    pub async fn join_chat(&self, chat: &str) -> Result<crate::Peer> {
+        let link = chat.trim().trim_start_matches("https://");
+        let (query, target) = if let Some(hash) = link
+            .strip_prefix("t.me/+")
+            .or_else(|| link.strip_prefix("t.me/joinchat/"))
+        {
+            ensure!(
+                !hash.is_empty()
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                "invalid invite link"
+            );
+            (json!({"_":"messages.importChatInvite","hash":hash}), None)
+        } else {
+            let peer = self
+                .group_ref(link.strip_prefix("t.me/").unwrap_or(chat))
+                .await?;
+            ensure!(peer.id.0 < -CHANNEL, "expected a channel or invite");
+            (
+                json!({"_":"channels.joinChannel","channel":peer.channel()}),
+                Some(peer.id),
+            )
+        };
+        let r = self.invoke(&query).await?;
+        ensure!(
+            kind(&r) == "messages.chatInviteJoinResultOk",
+            "join requires additional confirmation"
+        );
+        self.remember(&r["updates"]);
+        Self::peers(&r["updates"]["chats"])?
+            .into_iter()
+            .find(|p| target.is_none_or(|id| id == p.id()))
+            .context("missing joined chat")
+    }
+    pub async fn leave_chat(&self, chat: &str, delete: bool) -> Result<bool> {
+        let peer = self.group_ref(chat).await?;
+        if peer.id.0 < -CHANNEL {
+            return self
+                .chat_updates(json!({"_":"channels.leaveChannel","channel":peer.channel()}))
+                .await;
+        }
+        self.chat_updates(json!({"_":"messages.deleteChatUser","chat_id":-peer.id.0,"user_id":{"_":"inputUserSelf"}})).await?;
+        if delete {
+            self.affected_history(
+                json!({"_":"messages.deleteHistory","peer":peer.input(),"max_id":0}),
+            )
+            .await?;
+        }
+        Ok(true)
+    }
+    pub async fn delete_channel(&self, chat: &str) -> Result<bool> {
+        let peer = self.group_ref(chat).await?;
+        ensure!(peer.id.0 < -CHANNEL, "expected a channel or supergroup");
+        self.chat_updates(json!({"_":"channels.deleteChannel","channel":peer.channel()}))
+            .await
+    }
+    pub async fn delete_user_history(&self, chat: &str, user: &str) -> Result<bool> {
+        let peer = self.group_ref(chat).await?;
+        ensure!(peer.id.0 < -CHANNEL, "expected a channel or supergroup");
+        let participant = self.resolve_peer(user).await?;
+        Ok(self.affected_history(json!({"_":"channels.deleteParticipantHistory","channel":peer.channel(),"participant":participant.input()})).await?>0)
+    }
+    pub async fn set_chat_member_tag(&self, chat: &str, user: &str, tag: &str) -> Result<bool> {
+        let peer = self.group_ref(chat).await?;
+        let participant = self.resolve_peer(user).await?;
+        ensure!(participant.id.0 > 0, "expected a user");
+        self.chat_updates(json!({"_":"messages.editChatParticipantRank","peer":peer.input(),"participant":participant.input(),"rank":tag})).await
+    }
+    pub async fn delete_forum_topic(&self, chat: &str, thread: i32) -> Result<u32> {
+        ensure!(thread > 0, "invalid thread ID");
+        let peer = self.group_ref(chat).await?;
+        self.affected_history(
+            json!({"_":"messages.deleteTopicHistory","peer":peer.input(),"top_msg_id":thread}),
+        )
+        .await
+    }
     async fn group_ref(&self, chat: &str) -> Result<PeerRef> {
         let peer = self.resolve_peer(chat).await?;
         ensure!(peer.id.0 < 0, "expected a group or channel");
@@ -131,6 +312,9 @@ impl Client {
         ensure!(thread.is_none_or(|v| v > 0), "invalid thread ID");
         let peer = self.resolve_peer(chat).await?.input();
         let query = json!({"_":"messages.unpinAllMessages","peer":peer,"top_msg_id":thread});
+        self.affected_history(query).await
+    }
+    async fn affected_history(&self, query: Value) -> Result<u32> {
         let mut count = 0u32;
         for _ in 0..100 {
             let reply = self.invoke(&query).await?;
@@ -141,10 +325,10 @@ impl Client {
             }
             ensure!(
                 reply["offset"].as_i64().is_some_and(|v| v > 0) && n > 0,
-                "unpin made no progress"
+                "history operation made no progress"
             );
         }
-        anyhow::bail!("unpin exceeded 100 batches")
+        anyhow::bail!("history operation exceeded 100 batches")
     }
 
     /// Replaces the primary invite link, revoking the previous one.

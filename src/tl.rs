@@ -13,6 +13,7 @@ struct Field {
 }
 struct Def {
     name: &'static str,
+    result: &'static str,
     fields: Vec<Field>,
 }
 #[derive(Default)]
@@ -26,7 +27,7 @@ static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
         .lines()
         .chain(include_str!("auth_key.tl").lines())
     {
-        let Some((left, _)) = line.trim().split_once(" = ") else {
+        let Some((left, result)) = line.trim().split_once(" = ") else {
             continue;
         };
         let mut words = left.split_whitespace();
@@ -48,7 +49,14 @@ static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
             fields.push(Field { name, kind, flag });
         }
         schema.ids.insert(name, id);
-        schema.defs.insert(id, Def { name, fields });
+        schema.defs.insert(
+            id,
+            Def {
+                name,
+                fields,
+                result: result.trim_end_matches(';'),
+            },
+        );
     }
     schema
 });
@@ -181,16 +189,43 @@ impl<'a> Cursor<'a> {
     }
 }
 pub fn decode(data: &[u8]) -> Result<V> {
+    decode_as(data, "")
+}
+pub(crate) fn decode_reply(data: &[u8], method: &str) -> Result<V> {
+    let result = SCHEMA
+        .ids
+        .get(method)
+        .map(|id| SCHEMA.defs[id].result)
+        .unwrap_or("");
+    decode_as(data, result)
+}
+fn decode_as(data: &[u8], ty: &str) -> Result<V> {
     let mut cursor = Cursor::from_slice(data);
-    let value = cursor.object()?;
+    let value = cursor.read(ty, 0)?;
     ensure!(cursor.rest().is_empty(), "trailing TL data");
     Ok(value)
 }
 pub fn encode(value: &V) -> Result<Vec<u8>> {
     encode_bounded(value, 16 << 20)
 }
-pub(crate) fn request(value: &V) -> Result<Vec<u8>> {
+pub fn request(value: &V) -> Result<Vec<u8>> {
     encode_bounded(value, 1 << 20)
+}
+/// The API schema used by both the wire codec and the Python raw constructors.
+pub fn api_schema() -> &'static str {
+    include_str!("api.tl")
+}
+#[test]
+fn typed_vector_reply() -> Result<()> {
+    let data = [
+        VECTOR.to_le_bytes(),
+        1u32.to_le_bytes(),
+        77u32.to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(decode_reply(&data, "contacts.getContactIDs")?, json!([77]));
+    assert!(decode_reply(&data, "photos.deletePhotos").is_err());
+    Ok(())
 }
 fn encode_bounded(value: &V, limit: usize) -> Result<Vec<u8>> {
     let mut out = vec![];

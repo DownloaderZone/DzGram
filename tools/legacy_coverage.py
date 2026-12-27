@@ -1,5 +1,6 @@
 """Inventory the old Client mixins from a pinned git tree without importing them."""
 import ast
+import argparse
 import io
 import subprocess
 import tarfile
@@ -10,8 +11,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def methods(cls):
-    return {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    return {n.name: n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
             and not n.name.startswith("_")}
+
+
+def signature(node):
+    """Compare argument names, kinds and defaults without importing either package."""
+    args = node.args
+    positional = args.posonlyargs + args.args
+    defaults = [None] * (len(positional) - len(args.defaults)) + args.defaults
+    result = []
+    for index, (param, default) in enumerate(zip(positional, defaults)):
+        if index == 0 and param.arg == "self":
+            continue
+        result.append((param.arg, "/" if index < len(args.posonlyargs) else "",
+                       ast.unparse(default) if default else None))
+    if args.vararg:
+        result.append((args.vararg.arg, "*args", None))
+    for param, default in zip(args.kwonlyargs, args.kw_defaults):
+        result.append((param.arg, "*", ast.unparse(default) if default else None))
+    if args.kwarg:
+        result.append((args.kwarg.arg, "**", None))
+    return result
 
 
 def legacy():
@@ -29,21 +50,36 @@ def legacy():
              if group != "__init__.py" and node.bases}
     for base in classes["__init__.py", "Methods"].bases:
         group, root = roots[base.id]
-        names = set()
+        names = {}
         for mixin in root.bases:
-            names.update(methods(classes[group, mixin.id]))
+            for name, method in methods(classes[group, mixin.id]).items():
+                names.setdefault(name, method)
         yield group, names
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--differences", action="store_true", help="show mismatched parameters")
+    args = parser.parse_args()
     stub = ast.parse((ROOT / "dzgram/_native.pyi").read_text(encoding="utf-8"))
     current = methods(next(c for c in stub.body if isinstance(c, ast.ClassDef) and c.name == "Client"))
-    rows = sorted(legacy())
-    names = set().union(*(names for _, names in rows))
-    print(f"Legacy public mixin methods: {len(names)}; matching names: {len(names & current)}")
-    print("Matching names do not verify signatures, return types or behavior.")
-    for group, names in rows:
-        print(f"{group}: {len(names & current)}/{len(names)}; missing: {', '.join(sorted(names-current))}")
+    rows = list(legacy())
+    effective = {}
+    for _, methods_in_group in rows:
+        for name, method in methods_in_group.items():
+            effective.setdefault(name, method)
+    shared = effective.keys() & current.keys()
+    different = {n for n in shared if signature(effective[n]) != signature(current[n])}
+    print(f"Legacy public mixin methods: {len(effective)}; matching names: {len(shared)}")
+    print(f"Matching parameter names, kinds and defaults: {len(shared - different)}")
+    print("Annotations, iteration, return types and behavior require separate checks.")
+    if args.differences:
+        for name in sorted(different):
+            print(name, "legacy:", ascii(signature(effective[name])), "native:", ascii(signature(current[name])))
+        return
+    for group, methods_in_group in sorted(rows):
+        names = methods_in_group.keys()
+        print(f"{group}: {len(names & shared)}/{len(names)}; missing: {', '.join(sorted(names-shared))}")
 
 
 if __name__ == "__main__":

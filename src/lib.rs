@@ -24,6 +24,8 @@ pub use bots::{BotInfo, BotInfoField};
 mod cdn;
 mod chats;
 mod client;
+mod contacts;
+pub use contacts::PhoneContact;
 mod crypto;
 pub mod file_id;
 mod media;
@@ -32,6 +34,7 @@ mod messages;
 mod staging;
 mod storage;
 pub mod tl;
+mod topics;
 mod wire;
 pub mod telegram {
     pub use crate::tl;
