@@ -326,6 +326,26 @@ struct Client(Arc<dzgram::Client>);
 #[pymethods]
 impl Client {
     #[classattr]
+    fn get_bot_commands(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        bot_method(py, "get_bot_commands")
+    }
+    #[classattr]
+    fn set_bot_commands(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        bot_method(py, "set_bot_commands")
+    }
+    #[classattr]
+    fn delete_bot_commands(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        bot_method(py, "delete_bot_commands")
+    }
+    #[classattr]
+    fn get_chat_menu_button(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        bot_method(py, "get_chat_menu_button")
+    }
+    #[classattr]
+    fn set_chat_menu_button(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        bot_method(py, "set_chat_menu_button")
+    }
+    #[classattr]
     fn ask(py: Python<'_>) -> PyResult<Py<PyAny>> {
         listener(py, "ask")
     }
@@ -2054,6 +2074,9 @@ impl Client {
     }
 }
 
+fn bot_method(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    Ok(py.import("dzgram.bots")?.getattr(name)?.unbind())
+}
 fn handler(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
     Ok(py.import("dzgram.handlers")?.getattr(name)?.unbind())
 }

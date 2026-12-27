@@ -96,6 +96,7 @@ fn open_regular(path: &std::path::Path, lock: bool) -> Result<File> {
     let file = options.open(path)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected regular session file");
+    ensure!(!lock || meta.len() == 0, "session lock must be empty");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -104,8 +105,8 @@ fn open_regular(path: &std::path::Path, lock: bool) -> Result<File> {
             "session and lock must not have hard links"
         );
         ensure!(
-            lock || meta.mode() & 0o077 == 0,
-            "session must be private (chmod 600)"
+            meta.mode() & 0o077 == 0,
+            "session and lock must be private (chmod 600)"
         );
     }
     Ok(file)
@@ -369,6 +370,17 @@ mod tests {
         assert!(Store::open(Some(path)).is_err());
         Ok(())
     }
+    #[test]
+    fn reject_nonempty_lock_without_overwriting_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.dzsession");
+        let lock = path.with_extension("dzsession.lock");
+        drop(Store::open(Some(path.clone()))?);
+        std::fs::write(&lock, b"unexpected data")?;
+        assert!(Store::open(Some(path)).is_err());
+        assert_eq!(std::fs::read(lock)?, b"unexpected data");
+        Ok(())
+    }
     #[cfg(unix)]
     #[test]
     fn reject_shared_files_and_links() -> Result<()> {
@@ -377,6 +389,11 @@ mod tests {
         let path = dir.path().join("test.dzsession");
         Store::open(Some(path.clone()))?.save(true)?;
         assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
+        let lock = path.with_extension("dzsession.lock");
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))?;
+        assert!(Store::open(Some(path.clone())).is_err());
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))?;
+        drop(Store::open(Some(path.clone()))?);
         let alias = dir.path().join("alias.dzsession");
         std::fs::hard_link(&path, &alias)?;
         assert!(Store::open(Some(alias.clone())).is_err());

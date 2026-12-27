@@ -31,9 +31,11 @@ session in Telegram and retire its backups. A lost key requires a new login.
 Encryption does not prevent deletion, replacement by an older valid backup,
 or access by a compromised process. Use a distinct key per session.
 
-Session and lock paths must be regular files. Session JSON is limited to
-64 MiB. On Unix, restrict existing sessions with `chmod 600` before opening
-them. Use a private parent directory (`0700` on Unix, a per-user ACL on
+Session and lock paths must be regular files. Keep the empty `.dzsession.lock`
+file in place even when a client stops. Never remove it while a client is
+running. Avoid network filesystems because lock semantics vary. Session JSON
+is limited to 64 MiB. On Unix, apply `chmod 600` to both the session and any
+existing lock file before opening them. Use a private parent directory (`0700` on Unix, a per-user ACL on
 Windows). Protect backups, swap and crash dumps as credentials.
 Stop and await application tasks before closing the client. `close()` waits
 for the primary and pooled connection workers before releasing the lock.
@@ -178,6 +180,11 @@ cargo test --release --locked --lib staging::live_cdn -- --ignored --exact --noc
 ```
 
 ### Security review follow-up
+
+The MD5 value on small uploads is Telegram protocol metadata. Use a separate
+SHA-256 digest to check the file against a trusted copy. The media connection
+limit applies per datacenter; up to two pooled connections can be established
+at a time. Primary messaging connections are separate.
 
 Structured client requests and `invoke_raw` are limited to 1 MiB. Only
 allow trusted application code to construct them. Treat Telegram RPC

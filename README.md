@@ -107,13 +107,19 @@ Telegram supplies a service message. `export_chat_invite_link` revokes the
 previous primary link. Omitting `invite_link` in bulk approval or decline
 applies the action to all pending requests for that chat.
 
-`3.0.0a16` implements 160 of the 357 legacy method names, with 125 matching
+`3.0.0a16` implements 165 of the 357 legacy method names, with 130 matching
 parameter lists. These figures exclude checks of return objects and behavior.
 `leave_chat` returns a boolean. `get_forum_topics` is an async iterator;
 topic creators and last messages expose summaries. Sticker and effect
 records expose file IDs and metadata. Use `dzgram.types.InputPhoneContact`
 for imports. Calls that modify chats, contacts or login sessions require
 the same care as actions in Telegram's own client.
+
+Bots can read, replace and reset command lists for a language and scope.
+For example, `await app.get_bot_commands(scope=types.BotCommandScopeAllPrivateChats(),
+language_code="en")` reads the English list for private chats (`from dzgram
+import types`). `get_chat_menu_button()` reads the default menu; pass a user
+ID to read that user's menu. `set_chat_menu_button()` resets the default.
 
 ### Update handlers
 

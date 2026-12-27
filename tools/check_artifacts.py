@@ -21,7 +21,7 @@ def check(archive):
             for part in path.parts
         ):
             raise SystemExit(f"{archive.name}: unexpected private or generated file")
-    for module in ("__init__.py", "handlers.py", "filters.py", "listeners.py",
+    for module in ("__init__.py", "handlers.py", "filters.py", "listeners.py", "bots.py",
                    "types.py", "errors.py", "enums.py", "_native.pyi", "raw/__init__.py"):
         if not any(("/" + name).endswith("/dzgram/" + module) for name in names):
             raise SystemExit(f"{archive.name}: missing dzgram/{module}")

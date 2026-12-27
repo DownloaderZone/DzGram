@@ -13,6 +13,50 @@ from dzgram import Client, FileId, FileUniqueId
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_commands_and_menu_buttons(self):
+        from dzgram import types, raw
+        from types import SimpleNamespace
+        queries = []
+
+        async def invoke(query):
+            self.assertTrue(query.write())
+            queries.append(query)
+            if query._name == "bots.getBotCommands":
+                return [raw.types.BotCommand(command="help", description="Help")]
+            if query._name == "bots.getBotMenuButton":
+                return raw.types.BotMenuButton(text="Open", url="https://example.org")
+            if query._name == "users.getFullUser":
+                return SimpleNamespace(full_user=SimpleNamespace(bot_info=None))
+            return True
+
+        async with await Client.open(1, "hash") as app:
+            app.__dict__["invoke"] = invoke
+            commands = await app.get_bot_commands()
+            self.assertEqual(commands, [types.BotCommand("help", "Help")])
+            self.assertIsInstance(queries[-1].scope, raw.types.BotCommandScopeDefault)
+            scope = types.BotCommandScopeChatMember(-12, 45)
+            self.assertTrue(await app.set_bot_commands(commands, scope, "en"))
+            self.assertEqual(queries[-1].scope.user_id.user_id, 45)
+            self.assertEqual(queries[-1].scope.peer.chat_id, 12)
+            self.assertEqual(queries[-1].lang_code, "en")
+            self.assertTrue(await app.delete_bot_commands(types.BotCommandScopeAllPrivateChats()))
+            self.assertIsInstance(queries[-1].scope, raw.types.BotCommandScopeUsers)
+            self.assertIsInstance(await app.get_chat_menu_button(), types.MenuButtonDefault)
+            button = await app.get_chat_menu_button(45)
+            self.assertEqual(button.web_app.url, "https://example.org")
+            self.assertTrue(await app.set_chat_menu_button(45, button))
+            self.assertEqual(queries[-1].button.text, "Open")
+            self.assertTrue(await app.set_chat_menu_button())
+            self.assertIsInstance(queries[-1].button, raw.types.BotMenuButtonDefault)
+            count = len(queries)
+            for request in (app.set_bot_commands(commands * 101),
+                            app.set_bot_commands([types.BotCommand("/bad", "bad")]),
+                            app.delete_bot_commands(language_code="english"),
+                            app.set_chat_menu_button(-12, button)):
+                with self.assertRaises(ValueError):
+                    await request
+            self.assertEqual(len(queries), count)
+
     async def test_listener_lifecycle(self):
         from dzgram.errors import ListenerTimeout, ListenerStopped
         from dzgram.types import Identifier
@@ -44,6 +88,39 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             await app.terminate()
             with self.assertRaises(ListenerStopped):
                 await task
+
+    async def test_full_dispatcher_receives_reversed_replies(self):
+        from types import SimpleNamespace
+        async with await Client.open(1, "hash") as app:
+            updates = asyncio.Queue()
+            app.__dict__["_next_event"] = updates.get
+            waiting, done = asyncio.Event(), asyncio.Event()
+            ready, received = set(), {}
+
+            @app.on_message()
+            async def handler(client, message):
+                ready.add(message.sender_id)
+                if len(ready) == 32:
+                    waiting.set()
+                reply = await client.listen(user_id=message.sender_id, chat_id=1, timeout=10)
+                received[message.sender_id] = reply.id
+                if len(received) == 32:
+                    done.set()
+
+            def put(sender, mid):
+                update = SimpleNamespace(_name="updateNewMessage")
+                message = SimpleNamespace(chat_id=1, id=mid, sender_id=sender, outgoing=False)
+                updates.put_nowait(((update, [], []), message))
+
+            await app.initialize()
+            for i in range(1, 33):
+                put(i, i)
+            await asyncio.wait_for(waiting.wait(), 5)
+            for i in range(32, 0, -1):
+                put(i, i + 100)
+            await asyncio.wait_for(done.wait(), 5)
+            self.assertEqual(received, {i: i + 100 for i in range(1, 33)})
+            self.assertFalse(app.__dict__["_parked"])
 
     async def test_wait_inside_handler(self):
         from types import SimpleNamespace
@@ -357,6 +434,9 @@ asyncio.run(main())
                     for p, value in zip(params.values(), defaults + args.kw_defaults):
                         if value is not None and ast.unparse(value) == "enums.ListenerTypes.MESSAGE":
                             self.assertIs(p.default, dzgram.enums.ListenerTypes.MESSAGE)
+                            continue
+                        if value is not None and ast.unparse(value) == "types.BotCommandScopeDefault()":
+                            self.assertIsInstance(p.default, dzgram.types.BotCommandScopeDefault)
                             continue
                         expected = inspect.Parameter.empty if value is None else ast.literal_eval(value)
                         # PyO3 displays Rust's String::new() as Ellipsis.

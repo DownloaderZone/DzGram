@@ -10,6 +10,12 @@ from .enums import ListenerTypes
 from typing import TYPE_CHECKING
 
 from ._native import Dialog as Chat, Message, User
+from .bots import (
+    BotCommand, BotCommandScope, BotCommandScopeDefault, BotCommandScopeAllPrivateChats,
+    BotCommandScopeAllGroupChats, BotCommandScopeAllChatAdministrators, BotCommandScopeChat,
+    BotCommandScopeChatAdministrators, BotCommandScopeChatMember, MenuButton, MenuButtonDefault,
+    MenuButtonCommands, MenuButtonWebApp, WebAppInfo,
+)
 
 if TYPE_CHECKING:
     from . import Client
