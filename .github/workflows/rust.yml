@@ -24,7 +24,7 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$package.tgz" -o "$RUNNER_TEMP/audit.tgz"
           echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/audit.tgz" | sha256sum -c -
           tar xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" "$package/cargo-audit"
-          "$RUNNER_TEMP/$package/cargo-audit" audit
+          "$RUNNER_TEMP/$package/cargo-audit" audit --deny warnings
   docs:
     runs-on: ubuntu-latest
     steps:
@@ -71,10 +71,11 @@ jobs:
       - run: python -m pip check
       - run: python -I -m unittest discover -s bindings/tests -v
       - if: matrix.os == 'ubuntu-latest' && matrix.python == '3.10'
-        name: Test the same abi3 wheel on Python 3.11–3.13
+        name: Build from the source archive and test the wheel on Python 3.11–3.13
         run: |
-          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
-          python -m pip install uv==0.14.0
+          python -m pip install uv==0.14.0 maturin==1.17.1
+          maturin sdist --manifest-path bindings/Cargo.toml --out "$RUNNER_TEMP/sdist"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" "$RUNNER_TEMP"/sdist/dzgram-*.tar.gz
           for version in 3.11 3.12 3.13; do
             uv venv --no-project --python "$version" "$RUNNER_TEMP/$version"
             py="$RUNNER_TEMP/$version/bin/python"

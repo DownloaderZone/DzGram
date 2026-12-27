@@ -12,6 +12,19 @@ from dzgram import Client, FileId, FileUniqueId
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chat_validation(self):
+        async with await Client.open(1, "hash") as app:
+            for call in (app.archive_chats([]), app.unarchive_chats([1] * 101),
+                         app.set_chat_title(-1, ""), app.set_chat_username(-1, None),
+                         app.set_slow_mode(-1, 12), app.get_chat_online_count("me"),
+                         app.set_chat_message_auto_delete_time(1, -1),
+                         app.approve_chat_join_request(-1, 0),
+                         app.decline_all_chat_join_requests(-1, ""),
+                         app.toggle_forum_topic_is_pinned(-1, 0, False),
+                         app.unpin_all_chat_messages(-1, -1), app.terminate_session(0)):
+                with self.assertRaises(RuntimeError):
+                    await call
+
     async def test_context_manager_releases_on_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "managed.dzsession"

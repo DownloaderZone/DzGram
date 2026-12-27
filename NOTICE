@@ -16,3 +16,7 @@ GNU Lesser General Public License for more details.
 
 You should have received a copy of the GNU Lesser General Public License
 along with DzGram.  If not, see <http://www.gnu.org/licenses/>.
+
+Bundled num-prime 0.7.0 (https://github.com/uutils/num-prime) is licensed
+under MIT OR Apache-2.0. DzGram updates the lru dependency constraint in
+the bundled manifest. See vendor/num-prime-0.7.0/LICENSE-{MIT,APACHE}.

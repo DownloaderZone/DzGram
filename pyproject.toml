@@ -4,12 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "dzgram"
-version = "3.0.0a13"
+version = "3.0.0a14"
 description = "Async Telegram MTProto client powered by Rust"
 requires-python = ">=3.10"
 readme = "README.md"
 license = "LGPL-3.0-or-later"
-license-files = ["COPYING", "COPYING.lesser", "NOTICE"]
+license-files = ["COPYING", "COPYING.lesser", "NOTICE", "vendor/num-prime-0.7.0/LICENSE-MIT", "vendor/num-prime-0.7.0/LICENSE-APACHE"]
 
 [project.urls]
 Repository = "https://github.com/DownloaderZone/DzGram"
@@ -21,6 +21,7 @@ module-name = "dzgram._native"
 python-source = "."
 locked = true
 include = [
+    { path = "tools/legacy_coverage.py", format = "sdist" },
     { path = "docs/python.md", format = "sdist" },
     { path = "docs/operations.md", format = "sdist" },
     { path = "tools/generate_docs.py", format = "sdist" },

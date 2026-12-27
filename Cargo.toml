@@ -1,11 +1,12 @@
 [workspace]
 members = ["bindings"]
+exclude = ["vendor/num-prime-0.7.0"]
 default-members = ["."]
 resolver = "3"
 
 [package]
 name = "dzgram"
-version = "3.0.0-alpha.13"
+version = "3.0.0-alpha.14"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 description = "Asynchronous Telegram MTProto client for DzGram"
@@ -19,7 +20,7 @@ base64 = "0.23"
 bytes = "1"
 crypto-bigint = { version = "0.7.12", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
-num-prime = { version = "0.7", default-features = false }
+num-prime = { path = "vendor/num-prime-0.7.0", default-features = false }
 pbkdf2 = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"

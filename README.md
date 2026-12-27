@@ -102,6 +102,10 @@ method names on the old mixins. Version 3 is a partial port: for example,
 `search_messages` returns an awaited list, `send_document` and `send_photo`
 accept local paths, and `download_media` requires an explicit destination.
 Check argument names and return types when migrating.
+In `3.0.0a14`, chat settings and photo deletion return booleans even when
+Telegram supplies a service message. `export_chat_invite_link` revokes the
+previous primary link. Omitting `invite_link` in bulk approval or decline
+applies the action to all pending requests for that chat.
 
 ```python
 async with await Client.open(api_id, api_hash, "user.dzsession") as app:

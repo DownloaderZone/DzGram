@@ -133,6 +133,14 @@ enum Users {
     One(Chat),
     Many(Vec<Chat>),
 }
+impl Users {
+    fn keys(self) -> Vec<String> {
+        match self {
+            Self::One(chat) => vec![chat.key()],
+            Self::Many(chats) => chats.into_iter().map(Chat::key).collect(),
+        }
+    }
+}
 
 impl Chat {
     fn key(self) -> String {
@@ -340,6 +348,209 @@ impl Client {
         let c = self.0.clone();
         let password = zeroize::Zeroizing::new(password);
         run(py, async move { c.check_password(&password).await })
+    }
+    fn archive_chats<'a>(&self, py: Python<'a>, chat_ids: Users) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.set_archived(&chat_ids.keys(), true).await },
+        )
+    }
+    fn unarchive_chats<'a>(&self, py: Python<'a>, chat_ids: Users) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.set_archived(&chat_ids.keys(), false).await },
+        )
+    }
+    fn get_chat_online_count<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.get_chat_online_count(&chat_id.key()).await },
+        )
+    }
+    fn set_chat_title<'a>(&self, py: Python<'a>, chat_id: Chat, title: String) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.set_chat_title(&chat_id.key(), &title).await },
+        )
+    }
+    fn delete_chat_photo<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.delete_chat_photo(&chat_id.key()).await })
+    }
+    fn set_chat_description<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        description: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.set_chat_description(&chat_id.key(), &description).await
+        })
+    }
+    fn set_chat_username<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        username: Option<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.set_chat_username(&chat_id.key(), username.as_deref())
+                .await
+        })
+    }
+    fn set_slow_mode<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        seconds: Option<i32>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(
+            py,
+            async move { c.set_slow_mode(&chat_id.key(), seconds).await },
+        )
+    }
+    fn set_chat_protected_content<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        enabled: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.set_chat_protected_content(&chat_id.key(), enabled).await
+        })
+    }
+    fn set_chat_message_auto_delete_time<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_auto_delete_time: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.set_chat_message_auto_delete_time(&chat_id.key(), message_auto_delete_time)
+                .await
+        })
+    }
+    fn set_send_as_chat<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        send_as_chat_id: Chat,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.set_send_as_chat(&chat_id.key(), &send_as_chat_id.key())
+                .await
+        })
+    }
+    #[pyo3(signature=(chat_id,message_thread_id=None))]
+    fn unpin_all_chat_messages<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: Option<i32>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.unpin_all_chat_messages(&chat_id.key(), message_thread_id)
+                .await
+        })
+    }
+    /// Revoke the current primary invite link and return its replacement.
+    fn export_chat_invite_link<'a>(&self, py: Python<'a>, chat_id: Chat) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.export_chat_invite_link(&chat_id.key()).await
+        })
+    }
+    fn delete_chat_invite_link<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        invite_link: String,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.delete_chat_invite_link(&chat_id.key(), &invite_link)
+                .await
+        })
+    }
+    fn approve_chat_join_request<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        user_id: i64,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.process_join_request(&chat_id.key(), user_id, true).await
+        })
+    }
+    fn decline_chat_join_request<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        user_id: i64,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.process_join_request(&chat_id.key(), user_id, false).await
+        })
+    }
+    #[pyo3(signature=(chat_id,invite_link=None))]
+    fn approve_all_chat_join_requests<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        invite_link: Option<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.process_all_join_requests(&chat_id.key(), invite_link.as_deref(), true)
+                .await
+        })
+    }
+    #[pyo3(signature=(chat_id,invite_link=None))]
+    fn decline_all_chat_join_requests<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        invite_link: Option<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.process_all_join_requests(&chat_id.key(), invite_link.as_deref(), false)
+                .await
+        })
+    }
+    fn toggle_forum_topic_is_pinned<'a>(
+        &self,
+        py: Python<'a>,
+        chat_id: Chat,
+        message_thread_id: i32,
+        is_pinned: bool,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.toggle_forum_topic_is_pinned(&chat_id.key(), message_thread_id, is_pinned)
+                .await
+        })
+    }
+    fn terminate_session<'a>(&self, py: Python<'a>, session_id: i64) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.terminate_session(session_id).await })
+    }
+    fn terminate_all_other_sessions<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.terminate_all_other_sessions().await })
     }
     fn get_users<'a>(&self, py: Python<'a>, user_ids: Users) -> Awaitable<'a> {
         let c = self.0.clone();

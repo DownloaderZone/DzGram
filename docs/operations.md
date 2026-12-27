@@ -153,10 +153,9 @@ downcast errors to `TelegramError` to inspect codes. Authentication keys
 in memory and selected secret buffers are wiped on drop. Copies in Python
 strings, serialized values and OS caches can still remain.
 
-`num-prime` 0.7.0 currently depends on `lru` 0.16.4. RustSec reports
-RUSTSEC-2026-0253 for `LruCache::pop`. The upstream dependency constraint
-excludes the patched 0.18.2 version. Keep this warning visible in CI and
-resolve it before stable. No advisory is suppressed.
+The bundled `num-prime` manifest requires patched `lru` 0.18.2 or later
+in the 0.18 series (RUSTSEC-2026-0253). No advisory is suppressed.
+Review upstream releases to retire this temporary dependency patch.
 
 ### Package release
 

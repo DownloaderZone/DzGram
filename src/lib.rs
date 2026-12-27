@@ -20,6 +20,7 @@
 //! for the underlying update stream. Call [`Client::close`] when finished.
 mod auth;
 mod cdn;
+mod chats;
 mod client;
 mod crypto;
 pub mod file_id;

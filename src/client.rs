@@ -387,7 +387,7 @@ impl Client {
     pub async fn get_me(&self) -> Result<User> {
         self.get_chat(self.peer_ref(PeerId(0))).await
     }
-    async fn input_user(&self, user: &str) -> Result<V> {
+    pub(crate) async fn input_user(&self, user: &str) -> Result<V> {
         let peer = self.resolve_peer(user).await?;
         ensure!(peer.id.0 >= 0, "expected a user");
         Ok(if peer.id.0 == 0 {
@@ -1033,6 +1033,89 @@ mod tests {
     use super::*;
     use crate::InputMessage;
     use crate::TelegramError::{Disconnected, Rpc, Transport};
+    #[tokio::test]
+    async fn chat_admin_routes_and_flags() -> Result<()> {
+        let app = Client::open(1, "hash".into(), None).await?;
+        let mut batches = 0;
+        let mut approvals = 0;
+        let link = Link::fixture(move |q| {
+            let updates = json!({"_":"updatesTooLong"});
+            let yes = json!({"_":"boolTrue"});
+            Ok(match kind(&q) {
+                "folders.editPeerFolders" => {
+                    assert_eq!(q["folder_peers"][0]["peer"]["chat_id"], 8);
+                    assert_eq!(q["folder_peers"][0]["folder_id"], 1);
+                    updates
+                }
+                "messages.getOnlines" => json!({"_":"chatOnlines","onlines":17}),
+                "channels.editTitle" | "channels.editPhoto" | "channels.toggleSlowMode" => {
+                    assert_eq!(q["channel"]["channel_id"], 7);
+                    updates
+                }
+                "messages.editChatTitle" | "messages.editChatPhoto" => {
+                    assert_eq!(q["chat_id"], 8);
+                    updates
+                }
+                "messages.hideChatJoinRequest" | "messages.hideAllChatJoinRequests" => {
+                    assert_eq!(q["approved"] == true, approvals < 2);
+                    approvals += 1;
+                    if kind(&q) == "messages.hideChatJoinRequest" {
+                        assert_eq!(q["user_id"]["user_id"], 9);
+                    } else {
+                        assert_eq!(q["link"], "link");
+                    }
+                    updates
+                }
+                "messages.unpinAllMessages" => {
+                    batches += 1;
+                    assert_eq!(q["top_msg_id"], 5);
+                    json!({"_":"messages.affectedHistory","pts":2,"pts_count":1,"offset":2-batches})
+                }
+                "messages.exportChatInvite" => {
+                    assert_eq!(q["legacy_revoke_permanent"], true);
+                    json!({"_":"chatInviteExported","link":"link","admin_id":9,"date":1})
+                }
+                "messages.toggleNoForwards"
+                | "messages.setHistoryTTL"
+                | "messages.updatePinnedForumTopic" => updates,
+                "messages.saveDefaultSendAs"
+                | "messages.editChatAbout"
+                | "messages.deleteExportedChatInvite"
+                | "channels.updateUsername"
+                | "auth.resetAuthorizations"
+                | "account.resetAuthorization" => yes,
+                other => bail!("unexpected request {other}"),
+            })
+        });
+        app.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let channel = "-1000000000007";
+        assert!(app.set_archived(&["-8".into()], true).await?);
+        assert_eq!(app.get_chat_online_count("-8").await?, 17);
+        for chat in ["-8", channel] {
+            assert!(app.set_chat_title(chat, "group").await?);
+            assert!(app.delete_chat_photo(chat).await?);
+        }
+        for approved in [true, false] {
+            assert!(app.process_join_request(channel, 9, approved).await?);
+            assert!(
+                app.process_all_join_requests(channel, Some("link"), approved)
+                    .await?
+            );
+        }
+        assert_eq!(app.unpin_all_chat_messages(channel, Some(5)).await?, 2);
+        assert_eq!(app.export_chat_invite_link(channel).await?, "link");
+        assert!(app.delete_chat_invite_link(channel, "link").await?);
+        assert!(app.set_slow_mode(channel, None).await?);
+        assert!(app.set_chat_username(channel, None).await?);
+        assert!(app.set_chat_description(channel, "").await?);
+        assert!(app.set_chat_protected_content(channel, false).await?);
+        assert!(app.set_chat_message_auto_delete_time(channel, 0).await?);
+        assert!(app.set_send_as_chat(channel, "me").await?);
+        assert!(app.toggle_forum_topic_is_pinned(channel, 5, false).await?);
+        assert!(app.terminate_session(-123).await?);
+        assert!(app.terminate_all_other_sessions().await?);
+        app.close().await
+    }
     #[tokio::test]
     async fn account_methods_use_expected_peers_and_fields() -> Result<()> {
         let app = Client::open(1, "hash".into(), None).await?;
