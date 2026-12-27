@@ -10,6 +10,7 @@ use std::{
 
 pub static ORIGIN_ONLY: AtomicBool = AtomicBool::new(false);
 pub static VERIFIED: AtomicU64 = AtomicU64::new(0);
+pub static REDIRECTS: AtomicU64 = AtomicU64::new(0);
 static CUT: AtomicU64 = AtomicU64::new(0);
 
 // Close only the socket carrying the selected in-flight file part.
@@ -132,22 +133,65 @@ async fn cdn(app: &Client, root: &Path) -> Result<()> {
     let path = root.join("public.bin");
     let mut total = 0;
     let mut tested = 0;
-    for name in ["telegram", "durov", "TelegramTips"] {
-        if tested >= 36 {
-            break;
-        }
-        let history = budget
-            .read(app, || app.history(name, 60))
-            .await
-            .context("public channel history")?;
+    let target = std::env::var("DZ_CDN_POST").ok();
+    let channels = if let Some(post) = target.as_deref() {
+        let (name, id) = post
+            .strip_prefix("https://t.me/")
+            .and_then(|s| s.split_once('/'))
+            .context("expected https://t.me/username/message_id")?;
+        ensure!(
+            (5..=32).contains(&name.len())
+                && name.as_bytes()[0].is_ascii_alphabetic()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "expected public username"
+        );
+        let id = id.parse::<i32>()?;
+        ensure!(id > 0, "expected positive message ID");
+        vec![(name, Some(id))]
+    } else {
+        vec![("durov", None), ("TelegramTips", None), ("telegram", None)]
+    };
+    for (name, post) in channels {
+        let history = if let Some(id) = post {
+            let peer = budget.read(app, || app.resolve_peer(name)).await?;
+            ensure!(
+                peer.id
+                    .bot_api_dialog_id()
+                    .is_some_and(|id| id < -crate::CHANNEL),
+                "expected a public channel"
+            );
+            let ids = [id];
+            let messages = budget
+                .read(app, || app.get_messages_by_id(peer, &ids))
+                .await?;
+            vec![
+                messages
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .context("public post unavailable")?,
+            ]
+        } else {
+            budget
+                .read(app, || app.history(name, 60))
+                .await
+                .context("public channel history")?
+        };
         println!("Checking public documents in @{name}");
+        let mut sampled = 0;
+        let mut channel_bytes = 0;
         for msg in history {
             let Some(size) = msg.media().and_then(|m| m["document"]["size"].as_u64()) else {
                 continue;
             };
-            if !(65536..=64 << 20).contains(&size) || total + size > 512 << 20 || tested >= 36 {
+            if sampled >= 12 {
+                break;
+            }
+            if !(65536..=64 << 20).contains(&size) || channel_bytes + size > 170 << 20 {
                 continue;
             }
+            sampled += 1;
+            channel_bytes += size;
             total += size;
             tested += 1;
             ensure!(
@@ -176,7 +220,10 @@ async fn cdn(app: &Client, root: &Path) -> Result<()> {
             app.wait_for_transfer(1).await?;
         }
     }
-    anyhow::bail!("no CDN redirect for {tested} documents ({total} bytes); CDN unverified")
+    let redirects = REDIRECTS.load(Relaxed);
+    anyhow::bail!(
+        "CDN unverified: {tested} documents ({total} bytes), {redirects} redirects, no verified CDN bytes"
+    )
 }
 #[tokio::test]
 #[ignore = "live Telegram; sends and deletes a Saved Messages file; run alone"]

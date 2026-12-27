@@ -397,6 +397,8 @@ impl Message {
             };
             attempts = 0;
             if cdn && response.starts_with(&0xf18cda44u32.to_le_bytes()) {
+                #[cfg(all(test, target_os = "linux"))]
+                crate::staging::REDIRECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 pending.clear();
                 let size = expected.context("missing CDN file size")?;
                 let mut stop = self.client.stop_signal();

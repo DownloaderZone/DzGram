@@ -124,13 +124,20 @@ For the two opt-in Linux tests below, privately set `DZ_STAGING_SESSION`
 to a dedicated existing user `.dzsession` path, `DZ_EXPECT_USER` to its
 numeric user ID and `TG_ID` to the application ID. Run one at a time.
 The first sends and deletes one temporary file in Saved Messages. The
-second reads up to 36 public documents (512 MiB total plus one direct
-comparison) from Telegram announcement channels. It passes only if a CDN
+second reads up to 12 documents per channel across three public channels
+(170 MiB per channel plus one direct comparison). Set `DZ_CDN_POST` to a
+public `https://t.me/username/message_id` URL to test just that document
+(64 KiB through 64 MiB). The test passes only if a CDN
 redirect was verified and a second download from the origin has the same
 SHA-256. Telegram controls redirect eligibility. Public-media staging
 allows two additional read retries with a combined wait budget of 600
 seconds. Longer waits stop the run. Ordinary file-part retries retain
 their 30-second limit.
+
+The initial run on `1e5aa72` downloaded 36 documents from `@telegram`
+(195,534,148 bytes) with matching lengths. No CDN bytes were verified.
+The test now counts redirects separately so a fallback to the origin is
+distinguishable from a run with no redirects.
 
 ```sh
 cargo test --release --locked --lib staging::live_interruption -- --ignored --exact --nocapture
