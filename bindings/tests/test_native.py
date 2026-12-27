@@ -12,6 +12,16 @@ from dzgram import Client, FileId, FileUniqueId
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_validation(self):
+        async with await Client.open(1, "hash") as app:
+            for call in (app.answer_callback_query("bad"),
+                         app.answer_callback_query("1", cache_time=-1),
+                         app.answer_callback_query("1", text="x" * 201),
+                         app.get_bot_name(for_my_bot=-1),
+                         app.set_bot_info_description("", for_my_bot=-1)):
+                with self.assertRaises(RuntimeError):
+                    await call
+
     async def test_chat_validation(self):
         async with await Client.open(1, "hash") as app:
             for call in (app.archive_chats([]), app.unarchive_chats([1] * 101),

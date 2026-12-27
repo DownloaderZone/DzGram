@@ -349,6 +349,139 @@ impl Client {
         let password = zeroize::Zeroizing::new(password);
         run(py, async move { c.check_password(&password).await })
     }
+    #[pyo3(signature=(callback_query_id,text=None,show_alert=None,url=None,cache_time=0))]
+    fn answer_callback_query<'a>(
+        &self,
+        py: Python<'a>,
+        callback_query_id: String,
+        text: Option<String>,
+        show_alert: Option<bool>,
+        url: Option<String>,
+        cache_time: i32,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            c.answer_callback_query(
+                &callback_query_id,
+                text.as_deref(),
+                show_alert.unwrap_or(false),
+                url.as_deref(),
+                cache_time,
+            )
+            .await
+        })
+    }
+    #[pyo3(signature=(language_code="",for_my_bot=None))]
+    fn get_bot_name<'a>(
+        &self,
+        py: Python<'a>,
+        language_code: &str,
+        for_my_bot: Option<Chat>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let language = language_code.to_owned();
+        run(py, async move {
+            Ok(
+                c.get_bot_info(&language, for_my_bot.map(Chat::key).as_deref())
+                    .await?
+                    .name,
+            )
+        })
+    }
+    #[pyo3(signature=(language_code="",for_my_bot=None))]
+    fn get_bot_info_description<'a>(
+        &self,
+        py: Python<'a>,
+        language_code: &str,
+        for_my_bot: Option<Chat>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let language = language_code.to_owned();
+        run(py, async move {
+            Ok(
+                c.get_bot_info(&language, for_my_bot.map(Chat::key).as_deref())
+                    .await?
+                    .description,
+            )
+        })
+    }
+    #[pyo3(signature=(language_code="",for_my_bot=None))]
+    fn get_bot_info_short_description<'a>(
+        &self,
+        py: Python<'a>,
+        language_code: &str,
+        for_my_bot: Option<Chat>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let language = language_code.to_owned();
+        run(py, async move {
+            Ok(
+                c.get_bot_info(&language, for_my_bot.map(Chat::key).as_deref())
+                    .await?
+                    .about,
+            )
+        })
+    }
+    #[pyo3(signature=(name,language_code="",for_my_bot=None))]
+    fn set_bot_name<'a>(
+        &self,
+        py: Python<'a>,
+        name: String,
+        language_code: &str,
+        for_my_bot: Option<Chat>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let language = language_code.to_owned();
+        run(py, async move {
+            c.set_bot_info(
+                dzgram::BotInfoField::Name,
+                &name,
+                &language,
+                for_my_bot.map(Chat::key).as_deref(),
+            )
+            .await
+        })
+    }
+    #[pyo3(signature=(description,language_code="",for_my_bot=None))]
+    fn set_bot_info_description<'a>(
+        &self,
+        py: Python<'a>,
+        description: String,
+        language_code: &str,
+        for_my_bot: Option<Chat>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let language = language_code.to_owned();
+        run(py, async move {
+            c.set_bot_info(
+                dzgram::BotInfoField::Description,
+                &description,
+                &language,
+                for_my_bot.map(Chat::key).as_deref(),
+            )
+            .await
+        })
+    }
+    #[pyo3(signature=(short_description,language_code="",for_my_bot=None))]
+    fn set_bot_info_short_description<'a>(
+        &self,
+        py: Python<'a>,
+        short_description: String,
+        language_code: &str,
+        for_my_bot: Option<Chat>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let language = language_code.to_owned();
+        run(py, async move {
+            c.set_bot_info(
+                dzgram::BotInfoField::About,
+                &short_description,
+                &language,
+                for_my_bot.map(Chat::key).as_deref(),
+            )
+            .await
+        })
+    }
     fn archive_chats<'a>(&self, py: Python<'a>, chat_ids: Users) -> Awaitable<'a> {
         let c = self.0.clone();
         run(

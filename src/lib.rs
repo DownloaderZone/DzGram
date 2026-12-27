@@ -19,6 +19,8 @@
 //! [`Client::next_message`] consumes incoming messages. Use [`Client::next_update`]
 //! for the underlying update stream. Call [`Client::close`] when finished.
 mod auth;
+mod bots;
+pub use bots::{BotInfo, BotInfoField};
 mod cdn;
 mod chats;
 mod client;

@@ -1034,6 +1034,52 @@ mod tests {
     use crate::InputMessage;
     use crate::TelegramError::{Disconnected, Rpc, Transport};
     #[tokio::test]
+    async fn bot_profile_changes_only_requested_field() -> Result<()> {
+        let app = Client::open(1, "hash".into(), None).await?;
+        let link = Link::fixture(|q| {
+            match kind(&q) {
+                "bots.getBotInfo" => {
+                    assert!(q["bot"].is_null());
+                    return Ok(
+                        json!({"_":"bots.botInfo","name":"N","about":"A","description":"D"}),
+                    );
+                }
+                "bots.setBotInfo" => {
+                    assert_eq!(q["bot"]["user_id"], 42);
+                    assert_eq!(q["lang_code"], "en");
+                    assert_eq!(q["about"], "");
+                    assert!(q["description"].is_null() && q["name"].is_null());
+                }
+                "messages.setBotCallbackAnswer" => {
+                    assert_eq!(q["query_id"], i64::MAX);
+                    assert_eq!(q["alert"], true);
+                    assert_eq!(q["message"], "ok");
+                }
+                other => bail!("unexpected {other}"),
+            }
+            Ok(json!({"_":"boolTrue"}))
+        });
+        app.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let profile = app.get_bot_info("", None).await?;
+        assert_eq!(
+            (
+                profile.name.as_str(),
+                profile.about.as_str(),
+                profile.description.as_str()
+            ),
+            ("N", "A", "D")
+        );
+        assert!(
+            app.set_bot_info(crate::BotInfoField::About, "", "en", Some("42"))
+                .await?
+        );
+        assert!(
+            app.answer_callback_query(&i64::MAX.to_string(), Some("ok"), true, None, 0)
+                .await?
+        );
+        app.close().await
+    }
+    #[tokio::test]
     async fn chat_admin_routes_and_flags() -> Result<()> {
         let app = Client::open(1, "hash".into(), None).await?;
         let mut batches = 0;
