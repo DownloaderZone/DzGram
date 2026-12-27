@@ -110,6 +110,13 @@ in their first 100 dialogs. Three posts will be visible until cleanup.
 python -I tools/check_channel.py reader.dzsession writer.dzsession --test-channel -1001234567890
 ```
 
+Live staging result (`3.0.0a12`, `d2ce215`): a second account signed in
+by QR on the server. After the reader closed and reopened, it received
+the missed post before the live post. The message IDs matched channel
+history. The writer verified deletion of all three posts, and Telegram
+confirmed logout of the temporary reader. This run covered a clean
+restart; abrupt network loss remains a separate test.
+
 ### Package release
 
 Configure a protected `pypi` environment with required reviewers and a PyPI
