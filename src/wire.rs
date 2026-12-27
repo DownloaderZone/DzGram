@@ -151,6 +151,59 @@ enum Event {
     Reply(i64, Result<Vec<u8>>),
     Retry(i64),
 }
+/// A separate, ephemeral transport. It cannot access the account store or
+/// submit responses to the primary RPC or update queues.
+pub(crate) struct CdnConnection {
+    conn: Connection,
+    init: Option<i32>,
+}
+impl CdnConnection {
+    pub async fn open(
+        addr: SocketAddrV4,
+        dc: i32,
+        api: i32,
+        keys: &[(i64, crypto_bigint::U2048)],
+    ) -> Result<Self> {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        stream.write_all(&[0xee; 4]).await?;
+        let mut socket = Socket {
+            stream,
+            last: 0,
+            offset: 0,
+            buffer: BytesMut::new(),
+        };
+        let (auth, salt) = auth::negotiate_with_keys(&mut socket, dc, keys).await?;
+        let (updates, receiver) = mpsc::channel(1);
+        drop(receiver);
+        Ok(Self {
+            conn: Connection {
+                socket,
+                auth,
+                salt,
+                session: random_id(),
+                sequence: 0,
+                recent: VecDeque::new(),
+                ack: vec![],
+                updates,
+            },
+            init: Some(api),
+        })
+    }
+    pub async fn get(&mut self, token: &str, offset: u64, limit: usize) -> Result<Vec<u8>> {
+        let mut request = encode(
+            &json!({"_":"upload.getCdnFile","file_token":token,"offset":offset,"limit":limit}),
+        )?;
+        if let Some(api) = self.init.take() {
+            let init = encode(
+                &json!({"_":"initConnection","api_id":api,"device_model":"n/a","system_version":"n/a",
+                "app_version":"n/a","system_lang_code":"en","lang_pack":"","lang_code":"en","query":binary(&request)}),
+            )?;
+            request = encode(&json!({"_":"invokeWithLayer","layer":LAYER,"query":binary(&init)}))?;
+        }
+        self.conn.request(&request).await?
+    }
+}
 fn unpack(body: &[u8]) -> Result<Cow<'_, [u8]>> {
     let mut c = Cursor::from_slice(body);
     if c.int()? as u32 != 0x3072cfa1 {
@@ -360,6 +413,10 @@ impl Connection {
                 self.salt = c.long()?;
             }
             _ if name_for_id(tag).starts_with("update") => {
+                ensure!(
+                    !self.updates.is_closed(),
+                    "unexpected update on isolated connection"
+                );
                 self.updates
                     .try_send(decode(&body))
                     .map_err(|_| anyhow::anyhow!("update queue full or closed"))?;

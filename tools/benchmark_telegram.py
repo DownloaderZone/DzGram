@@ -94,8 +94,8 @@ if __name__ == "__main__":
     parser.add_argument("--download", type=int, default=16, choices=range(1, 17))
     parser.add_argument("--connections", type=int, default=8, choices=range(1, 9))
     args = parser.parse_args()
-    if not 1 <= args.mib <= 2000:
-        parser.error("Choose a size of 1–2000 MiB")
+    if not 1 <= args.mib <= 4000:
+        parser.error("Choose a size of 1–4000 MiB; above 2000 requires Telegram Premium")
     if args.legacy:
         if args.session or not os.getenv("TG_SESSION"):
             parser.error("For --legacy set TG_SESSION instead of passing a path")

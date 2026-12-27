@@ -2,8 +2,8 @@
 
 DzGram 3 is in alpha. The bindings require CPython 3.10 or newer.
 Use a dedicated account for staging. The client
-supports production IPv4 TCP datacenters. CDN redirects, secret chats and
-automatic reconstruction of expired history are outside this release.
+supports production IPv4 TCP datacenters. Secret chats and automatic
+reconstruction of expired history are outside this release.
 
 ## Sessions
 
@@ -35,6 +35,11 @@ history. Flushing per message has disk overhead; batching increases the
 number of messages that can replay after a crash.
 
 ## Failure handling
+
+- Known-size CDN downloads use an isolated temporary connection. A failed
+  integrity check stops the download and preserves the destination. Invalid
+  file or request tokens restart the redirected portion at the original DC.
+  The CDN path needs live validation with eligible public-channel media.
 
 - The transport sends idle pings. After 75 seconds without an incoming
   packet it terminates the connection. A new operation reconnects on demand.
@@ -71,3 +76,37 @@ number of messages that can replay after a crash.
 5. Review authentication, session storage and transport security before
    handling production credentials. Keep the previous wheel and a protected
    session backup for rollback. Never start both versions on the same session.
+
+### Repeatable checks
+
+Run `cargo test --release --locked --lib multi_gigabyte_files -- --ignored --nocapture`
+with at least 12 GiB free. This exercises a local fixture at 2,000,000,000
+and 4,000,000,000 bytes, including SHA-256 verification. Live uploads above
+2,000 MiB need a Premium user and sufficient temporary space.
+
+Install `psutil` separately in a test environment with the wheel. Run
+`python -I tools/soak.py report.jsonl` for 24 hours. The offline test opens
+and closes sessions, cancels readers, flushes concurrent checkpoints and
+samples memory and handles. It stops if growth exceeds 128 MiB or 128
+handles. A passing report ends with `"done": true`. Run a separate
+network soak before relying on sustained Telegram throughput.
+
+For channel recovery, use two dedicated authorized user sessions with
+`TG_ID` and `TG_HASH` set privately. Use only a staging channel where the
+writer can post and delete messages and both accounts have the channel
+in their first 100 dialogs. Three posts will be visible until cleanup.
+
+```sh
+python -I tools/check_channel.py reader.dzsession writer.dzsession --test-channel -1001234567890
+```
+
+### Package release
+
+Configure a protected `pypi` environment with required reviewers and a PyPI
+trusted publisher for `DownloaderZone/DzGram`, workflow `release.yml`,
+environment `pypi`. Protect `rust-v*` tags. After approval, a tag matching
+`rust-v<package version>` on the `rust` branch triggers the release workflow.
+It checks the version, runs `cargo audit` and CI, builds and tests Linux
+x86-64, Windows x64 and macOS arm64 wheels, builds the source distribution,
+then requests environment approval for publishing. Ordinary branch pushes
+do not publish packages. An advisory scan does not replace security review.

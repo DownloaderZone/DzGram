@@ -29,10 +29,10 @@ fn upload_request(id: i64, part: usize, total: usize, big: bool, len: usize) -> 
     out.resize((start + len).next_multiple_of(4), 0);
     (out, start)
 }
-fn download_request(location: &[u8], offset: u64, limit: usize) -> Vec<u8> {
+fn download_request(location: &[u8], offset: u64, limit: usize, cdn: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(location.len() + 20);
     out.extend(0xbe5335beu32.to_le_bytes());
-    out.extend(0i32.to_le_bytes());
+    out.extend((if cdn { 2i32 } else { 0 }).to_le_bytes());
     out.extend(location);
     out.extend(offset.to_le_bytes());
     out.extend((limit as i32).to_le_bytes());
@@ -201,9 +201,15 @@ impl Client {
         self.send(peer, InputMessage::new().text(caption).media(media))
             .await
     }
-    async fn first_remote_part(&self, dc: i32, location: &[u8], limit: usize) -> Result<Vec<u8>> {
+    async fn first_remote_part(
+        &self,
+        dc: i32,
+        location: &[u8],
+        limit: usize,
+        cdn: bool,
+    ) -> Result<Vec<u8>> {
         let link = self.link(dc)?;
-        match link.invoke(download_request(location, 0, limit)).await {
+        match link.invoke(download_request(location, 0, limit, cdn)).await {
             Err(e)
                 if dc != self.home() && e.to_string().starts_with("401 AUTH_KEY_UNREGISTERED") =>
             {
@@ -215,7 +221,7 @@ impl Client {
                     &json!({"_":"auth.importAuthorization","id":auth["id"],"bytes":auth["bytes"]}),
                 )
                 .await?;
-                link.invoke(download_request(location, 0, limit)).await
+                link.invoke(download_request(location, 0, limit, cdn)).await
             }
             result => result,
         }
@@ -285,6 +291,7 @@ impl Message {
             PART
         };
         let mut next = 0;
+        let mut cdn = expected.is_some();
         let mut window = if expected.is_some() {
             download_window.unwrap_or(window)
         } else {
@@ -293,7 +300,9 @@ impl Message {
         let mut pending = VecDeque::with_capacity(window);
         if dc != self.client.home() {
             pending.push_back(Chunk::Ready(
-                self.client.first_remote_part(dc, &location, limit).await,
+                self.client
+                    .first_remote_part(dc, &location, limit, cdn)
+                    .await,
             ));
             next = limit as u64;
         }
@@ -305,11 +314,15 @@ impl Message {
         while expected != Some(written) {
             if matches!(pending.front(), Some(Chunk::Retry)) {
                 pending[0] = if written == 0 && dc != self.client.home() {
-                    Chunk::Ready(self.client.first_remote_part(dc, &location, limit).await)
+                    Chunk::Ready(
+                        self.client
+                            .first_remote_part(dc, &location, limit, cdn)
+                            .await,
+                    )
                 } else {
                     Chunk::Pending(
                         links[lane(written, window)]
-                            .enqueue(download_request(&location, written, limit))
+                            .enqueue(download_request(&location, written, limit, cdn))
                             .await?,
                     )
                 };
@@ -320,7 +333,7 @@ impl Message {
             {
                 pending.push_back(Chunk::Pending(
                     links[lane(next, window)]
-                        .enqueue(download_request(&location, next, limit))
+                        .enqueue(download_request(&location, next, limit, cdn))
                         .await?,
                 ));
                 next += limit as u64;
@@ -355,6 +368,30 @@ impl Message {
                 }
             };
             attempts = 0;
+            if cdn && response.starts_with(&0xf18cda44u32.to_le_bytes()) {
+                pending.clear();
+                let size = expected.context("missing CDN file size")?;
+                let mut stop = self.client.stop_signal();
+                let result = tokio::select! {
+                    _=stop.wait_for(|v|*v)=>anyhow::bail!("client closed"),
+                    r=crate::cdn::download(&self.client,dc,decode(&response)?,written,size,&mut file)=>r,
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(err)
+                        if matches!(
+                            err.to_string().as_str(),
+                            "400 FILE_TOKEN_INVALID" | "400 REQUEST_TOKEN_INVALID"
+                        ) =>
+                    {
+                        file.seek(SeekFrom::Start(written)).await?;
+                        next = written;
+                        cdn = false;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             let chunk = payload(&response)?;
             ensure!(chunk.len() <= limit, "oversized download");
             if let Some(size) = expected {
@@ -446,7 +483,13 @@ mod tests {
         let location = json!({"_":"inputDocumentFileLocation","id":1,"access_hash":2,"file_reference":"AA==","thumb_size":""});
         let query = json!({"_":"upload.getFile","location":location,"offset":PART,"limit":PART});
         assert_eq!(
-            download_request(&encode(&location)?, PART as u64, PART),
+            download_request(&encode(&location)?, PART as u64, PART, false),
+            encode(&query)?
+        );
+        let mut query = query;
+        query["cdn_supported"] = json!(true);
+        assert_eq!(
+            download_request(&encode(&location)?, PART as u64, PART, true),
             encode(&query)?
         );
         Ok(())

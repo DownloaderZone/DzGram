@@ -19,6 +19,7 @@
 //! [`Client::next_message`] consumes incoming messages. Use [`Client::next_update`]
 //! for the underlying update stream. Call [`Client::close`] when finished.
 mod auth;
+mod cdn;
 mod client;
 mod crypto;
 pub mod file_id;

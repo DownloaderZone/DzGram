@@ -275,7 +275,10 @@ by 30 ms. Actual Telegram throughput also depends on routing and server limits.
 - The client uses direct IPv4 TCP connections to production datacenters.
   Account update recovery uses `updates.getDifference`. Known channel gaps
   use `updates.getChannelDifference` when the client has a saved position
-  and access hash. CDN redirects remain unsupported.
+  and access hash. Known-size downloads support experimental Telegram CDN
+  redirects. Each decrypted range must match a SHA-256 digest from the
+  original datacenter before it can be written. Unknown-size downloads
+  keep requesting data from the original datacenter.
 - For the previous Python implementation, including `Client("name")`, filters,
   decorators, plugins and generated Python TL classes, use the
   [dev branch](https://github.com/DownloaderZone/DzGram/tree/dev).

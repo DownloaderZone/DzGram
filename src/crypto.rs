@@ -3,7 +3,7 @@
 use anyhow::{Result, bail, ensure};
 use crypto_bigint::{
     U64, U256, U2048,
-    modular::{MontyForm, MontyParams},
+    modular::{FixedMontyForm as MontyForm, FixedMontyParams as MontyParams},
 };
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -58,7 +58,7 @@ impl AuthKey {
 
 // Telegram production RSA public key (e = 65537). Verify its TL fingerprint in tests.
 pub const PRODUCTION_FINGERPRINT: i64 = 0xd09d1d85de64fd85u64 as i64;
-const MODULUS: U2048 = U2048::from_be_hex(concat!(
+pub(crate) const MODULUS: U2048 = U2048::from_be_hex(concat!(
     "e8bb3305c0b52c6cf2afdf7637313489e63e05268e5badb601af417786472e5f",
     "93b85438968e20e6729a301c0afc121bf7151f834436f7fda680847a66bf64ac",
     "cec78ee21c0b316f0edafe2f41908da7bd1f4a5107638eeb67040ace472a14f9",
@@ -75,9 +75,13 @@ fn xor(mut a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
     a
 }
 /// Telegram RSA_PAD: https://core.telegram.org/mtproto/auth_key
-pub fn rsa_pad(inner: &[u8]) -> Result<[u8; 256]> {
+pub fn rsa_pad(inner: &[u8], modulus: U2048) -> Result<[u8; 256]> {
     ensure!(inner.len() <= 144, "oversized inner data");
-    let params = MontyParams::new(MODULUS.to_odd().unwrap());
+    ensure!(
+        modulus.to_be_bytes()[0] >= 128 && modulus.to_be_bytes()[255] & 1 == 1,
+        "invalid RSA public key"
+    );
+    let params = MontyParams::new(modulus.to_odd().unwrap());
     for _ in 0..32 {
         let mut block = random_array::<256>();
         block[32..32 + inner.len()].copy_from_slice(inner);
@@ -89,11 +93,12 @@ pub fn rsa_pad(inner: &[u8]) -> Result<[u8; 256]> {
         let masked = xor(*key, sha256(&[&block[32..]]));
         block[..32].copy_from_slice(&masked);
         let input = U2048::from_be_slice(&block);
-        if input < MODULUS {
-            return Ok(MontyForm::new(&input, params)
+        if input < modulus {
+            return Ok(MontyForm::new(&input, &params)
                 .pow(&U64::from(65537u64))
                 .retrieve()
-                .to_be_bytes());
+                .to_be_bytes()
+                .into());
         }
     }
     bail!("could not pad handshake")
@@ -112,7 +117,7 @@ const PRIME: U2048 = U2048::from_be_hex(concat!(
 ));
 fn group(g: i32, p: &[u8]) -> Result<U2048> {
     ensure!(
-        p == PRIME.to_be_bytes() && matches!(g, 3 | 4 | 7),
+        p == &PRIME.to_be_bytes()[..] && matches!(g, 3 | 4 | 7),
         "unsupported Telegram DH group"
     );
     Ok(U2048::from(g as u64))
@@ -145,10 +150,13 @@ pub fn exchange(g: i32, p: &[u8], ga: &[u8]) -> Result<(AuthKey, [u8; 256])> {
     check_dh(&remote)?;
     let params = MontyParams::new(PRIME.to_odd().unwrap());
     let secret = U2048::from_be_slice(&random_array::<256>());
-    let local = MontyForm::new(&generator, params).pow(&secret).retrieve();
+    let local = MontyForm::new(&generator, &params).pow(&secret).retrieve();
     check_dh(&local)?;
-    let key = MontyForm::new(&remote, params).pow(&secret).retrieve();
-    Ok((AuthKey::from_bytes(key.to_be_bytes()), local.to_be_bytes()))
+    let key = MontyForm::new(&remote, &params).pow(&secret).retrieve();
+    Ok((
+        AuthKey::from_bytes(key.to_be_bytes().into()),
+        local.to_be_bytes().into(),
+    ))
 }
 
 pub mod srp {
@@ -178,10 +186,10 @@ pub mod srp {
         let generator = group(params.g, params.p)?;
         let server = public(params.g_b)?;
         let modulus = MontyParams::new(PRIME.to_odd().unwrap());
-        let g = MontyForm::new(&generator, modulus);
+        let g = MontyForm::new(&generator, &modulus);
         let local = g.pow(&a).retrieve();
         check_dh(&local)?;
-        let g_a = local.to_be_bytes();
+        let g_a: [u8; 256] = local.to_be_bytes().into();
         let b = server.to_be_bytes();
         let u = U256::from_be_slice(&sha256(&[&g_a, &b]));
         ensure!(u != U256::ZERO, "invalid SRP challenge");
@@ -193,7 +201,7 @@ pub mod srp {
         let x = U256::from_be_slice(&sha256(&[s2, &*derived, s2]));
         let padded_g = generator.to_be_bytes();
         let k: U2048 = U256::from_be_slice(&sha256(&[params.p, &padded_g])).resize();
-        let base = MontyForm::new(&server, modulus) - MontyForm::new(&k, modulus) * g.pow(&x);
+        let base = MontyForm::new(&server, &modulus) - MontyForm::new(&k, &modulus) * g.pow(&x);
         check_dh(&base.retrieve())?;
         let wide_u: U4096 = u.resize();
         let exponent: U4096 = wide_u.wrapping_mul(&x).wrapping_add(&a.resize());
@@ -223,9 +231,9 @@ mod tests {
             i64::from_le_bytes(digest[12..].try_into()?),
             PRODUCTION_FINGERPRINT
         );
-        let ciphertext = rsa_pad(&[9; 96])?;
+        let ciphertext = rsa_pad(&[9; 96], MODULUS)?;
         assert!(U2048::from_be_slice(&ciphertext) < MODULUS);
-        assert!(rsa_pad(&[0; 145]).is_err());
+        assert!(rsa_pad(&[0; 145], MODULUS).is_err());
         Ok(())
     }
 
@@ -276,9 +284,9 @@ mod tests {
         };
         let proof = srp::prove(&params, b"example", U2048::from_be_slice(&[31; 256]))?;
         assert_eq!(
-            proof.m1,
-            U256::from_be_hex("711fe42479657576f5eef134859227d6893ec4297c717c3435af6ca28fb99f1c")
-                .to_be_bytes()
+            &proof.m1[..],
+            &U256::from_be_hex("711fe42479657576f5eef134859227d6893ec4297c717c3435af6ca28fb99f1c")
+                .to_be_bytes()[..]
         );
         Ok(())
     }

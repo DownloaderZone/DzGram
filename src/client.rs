@@ -204,6 +204,12 @@ impl Client {
     pub(crate) fn home(&self) -> i32 {
         self.0.store.data.lock().unwrap().home
     }
+    pub(crate) fn stop_signal(&self) -> watch::Receiver<bool> {
+        self.0.stop.subscribe()
+    }
+    pub(crate) fn api_id(&self) -> i32 {
+        self.0.api
+    }
     pub(crate) async fn wait_for_transfer(&self, seconds: u64) -> Result<()> {
         let mut stop = self.0.stop.subscribe();
         tokio::select! {
@@ -807,6 +813,31 @@ mod tests {
     use super::*;
     use crate::InputMessage;
     #[tokio::test]
+    async fn invalid_cdn_redirect_never_replaces_existing_file() -> Result<()> {
+        let client = Client::open(1, "test".into(), None).await?;
+        let link = Link::fixture(|q| {
+            assert_eq!(q["cdn_supported"], true);
+            Ok(
+                json!({"_":"upload.fileCdnRedirect","dc_id":9,"file_token":"AQ==",
+                "encryption_key":"AQ==","encryption_iv":binary(&[0;16]),"file_hashes":[]}),
+            )
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        client.0.tx.try_send(Ok(json!({"_":"updateNewMessage","message":{"_":"message","id":1,"peer_id":{"_":"peerUser","user_id":9},
+            "media":{"_":"messageMediaDocument","document":{"_":"document","id":4,"access_hash":23,"file_reference":"","size":10,"dc_id":2}}}}))).unwrap();
+        let msg = client.next_message().await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("existing");
+        std::fs::write(&path, b"original")?;
+        assert_eq!(
+            msg.download_media(&path).await.unwrap_err().to_string(),
+            "invalid CDN key"
+        );
+        assert_eq!(std::fs::read(path)?, b"original");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        client.close().await
+    }
+    #[tokio::test]
     async fn phone_login_handles_invalid_code_and_password_challenge() -> Result<()> {
         for two_step in [true, false] {
             let client = Client::open(1, "test".into(), None).await?;
@@ -1165,12 +1196,19 @@ mod tests {
     #[tokio::test]
     #[ignore = "large local file benchmark; requires 3.1 GiB of temporary space"]
     async fn bench_large_files() -> Result<()> {
+        file_round_trips(&[(256 << 20), (1024 << 20) + 37], &[1, 8]).await
+    }
+    #[tokio::test]
+    #[ignore = "2 GB and 4 GB round trips; requires 12 GiB of temporary space"]
+    async fn multi_gigabyte_files() -> Result<()> {
+        file_round_trips(&[2_000_000_000, 4_000_000_000], &[16]).await
+    }
+    async fn file_round_trips(sizes: &[usize], windows: &[usize]) -> Result<()> {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Seek, SeekFrom, Write};
         use std::time::Instant;
         const MIB: usize = 1 << 20;
-        for (mib, tail) in [(256, 0), (1024, 37)] {
-            let size = mib * MIB + tail;
+        for &size in sizes {
             let dir = tempfile::tempdir()?;
             let src = dir.path().join("source.bin");
             let dest = dir.path().join("output.bin");
@@ -1186,7 +1224,7 @@ mod tests {
                 }
             }
             let expected = expected.finalize();
-            for window in [1, 8] {
+            for &window in windows {
                 let client = Client::open_with_window(1, "test".into(), None, window).await?;
                 let mut remote = tempfile::tempfile_in(dir.path())?;
                 let parts = size.div_ceil(MIB / 2);

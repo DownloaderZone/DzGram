@@ -12,6 +12,18 @@ fn check(v: &Value, expected: &str, nonce: &str, server: &str) -> Result<()> {
     Ok(())
 }
 pub async fn negotiate(socket: &mut Socket, dc: i32) -> Result<(AuthKey, i64)> {
+    negotiate_with_keys(
+        socket,
+        dc,
+        &[(crypto::PRODUCTION_FINGERPRINT, crypto::MODULUS)],
+    )
+    .await
+}
+pub(crate) async fn negotiate_with_keys(
+    socket: &mut Socket,
+    dc: i32,
+    keys: &[(i64, crypto_bigint::U2048)],
+) -> Result<(AuthKey, i64)> {
     let nonce = binary(&random_array::<16>());
     let offer = socket
         .plain(json!({"_":"req_pq_multi","nonce":nonce}))
@@ -19,13 +31,10 @@ pub async fn negotiate(socket: &mut Socket, dc: i32) -> Result<(AuthKey, i64)> {
     let server = offer["server_nonce"].as_str().context("missing nonce")?;
     check(&offer, "resPQ", &nonce, server)?;
     let fingerprints = list(&offer["server_public_key_fingerprints"]);
-    ensure!(
-        fingerprints
-            .iter()
-            .any(|f| *f == crypto::PRODUCTION_FINGERPRINT),
-        "unknown Telegram key"
-    );
-    let fp = crypto::PRODUCTION_FINGERPRINT;
+    let &(fp, modulus) = keys
+        .iter()
+        .find(|(fp, _)| fingerprints.iter().any(|f| f.as_i64() == Some(*fp)))
+        .ok_or_else(|| anyhow::anyhow!("unknown Telegram key"))?;
     let pq = u64::from_be_bytes(
         bytes(&offer["pq"])?
             .try_into()
@@ -51,7 +60,7 @@ pub async fn negotiate(socket: &mut Socket, dc: i32) -> Result<(AuthKey, i64)> {
     let params = socket
         .plain(
             json!({"_":"req_DH_params","nonce":nonce,"server_nonce":server,"p":p,"q":q,
-        "public_key_fingerprint":fp,"encrypted_data":binary(&crypto::rsa_pad(&inner)?)}),
+        "public_key_fingerprint":fp,"encrypted_data":binary(&crypto::rsa_pad(&inner,modulus)?)}),
         )
         .await?;
     check(&params, "server_DH_params_ok", &nonce, server)?;
