@@ -1,6 +1,7 @@
 # Operating DzGram
 
-`3.0.0a9` is an alpha. Use a dedicated account for staging. The client
+DzGram 3 is in alpha. The bindings require CPython 3.10 or newer.
+Use a dedicated account for staging. The client
 supports production IPv4 TCP datacenters. CDN redirects, secret chats and
 automatic reconstruction of expired history are outside this release.
 

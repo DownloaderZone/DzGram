@@ -34,7 +34,7 @@ Rust types and iterators are no longer exported.
 ## Python
 
 With Rust installed, run these commands at the repository root in a virtual
-environment (CPython 3.9+):
+environment (CPython 3.10+):
 
 ```sh
 python -m pip install .
