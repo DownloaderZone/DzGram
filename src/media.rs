@@ -87,6 +87,9 @@ fn flood_wait(e: &anyhow::Error) -> Option<u64> {
         .ok()
         .filter(|n| (1..=30).contains(n))
 }
+fn part_delay(error: &anyhow::Error, attempts: u8) -> Option<u64> {
+    flood_wait(error).or_else(|| crate::wire::transient(error).then(|| 1 << attempts.min(2)))
+}
 fn uploaded(reply: Result<Vec<u8>>) -> Result<()> {
     ensure!(reply? == 0x997275b5u32.to_le_bytes(), "file part rejected");
     Ok(())
@@ -170,7 +173,7 @@ impl Client {
             while !pending.is_empty() {
                 let (request, result) = completed(&mut pending).await;
                 if let Err(err) = result {
-                    let delay = flood_wait(&err)
+                    let delay = part_delay(&err, request.attempts)
                         .filter(|_| request.attempts < 3)
                         .ok_or(err)?;
                     wait = wait.max(delay);
@@ -301,11 +304,15 @@ impl Message {
         let mut written = 0u64;
         while expected != Some(written) {
             if matches!(pending.front(), Some(Chunk::Retry)) {
-                pending[0] = Chunk::Pending(
-                    links[lane(written, window)]
-                        .enqueue(download_request(&location, written, limit))
-                        .await?,
-                );
+                pending[0] = if written == 0 && dc != self.client.home() {
+                    Chunk::Ready(self.client.first_remote_part(dc, &location, limit).await)
+                } else {
+                    Chunk::Pending(
+                        links[lane(written, window)]
+                            .enqueue(download_request(&location, written, limit))
+                            .await?,
+                    )
+                };
             }
             while pending.len() < window
                 && expected.is_none_or(|n| next < n)
@@ -327,7 +334,7 @@ impl Message {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    let Some(mut wait) = flood_wait(&e).filter(|_| attempts < 3) else {
+                    let Some(mut wait) = part_delay(&e, attempts).filter(|_| attempts < 3) else {
                         return Err(e);
                     };
                     for slot in &mut pending {
@@ -337,7 +344,7 @@ impl Message {
                         }
                         match old.receive().await {
                             Ok(data) => *slot = Chunk::Ready(Ok(data)),
-                            Err(err) => wait = wait.max(flood_wait(&err).ok_or(err)?),
+                            Err(err) => wait = wait.max(part_delay(&err, attempts).ok_or(err)?),
                         }
                     }
                     pending.push_front(Chunk::Retry);

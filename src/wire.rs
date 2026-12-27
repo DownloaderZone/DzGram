@@ -20,6 +20,38 @@ use tokio::{
 };
 
 const MAX: usize = 16 * 1024 * 1024;
+// Only callers that can safely repeat their operation use this classification.
+pub(crate) fn transient(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return matches!(
+            io.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NotConnected
+        );
+    }
+    matches!(
+        error.to_string().as_str(),
+        "Telegram disconnected"
+            | "Telegram RPC timeout"
+            | "Telegram connection timed out"
+            | "Telegram write timeout"
+            | "Telegram connect timeout"
+            | "Telegram heartbeat timeout"
+    )
+}
+fn copy_failure(error: &anyhow::Error) -> anyhow::Error {
+    if transient(error) {
+        anyhow::anyhow!("Telegram disconnected")
+    } else {
+        anyhow::anyhow!("{error}")
+    }
+}
 const DC: [&str; 5] = [
     "149.154.175.53",
     "149.154.167.51",
@@ -383,8 +415,11 @@ impl Connection {
         pending: &mut HashMap<i64, Pending>,
         media: bool,
     ) -> Result<()> {
+        let mut last_received = Instant::now();
         loop {
             let now = Instant::now();
+            let heartbeat = last_received + Duration::from_secs(75);
+            ensure!(now < heartbeat, "Telegram heartbeat timeout");
             // A cancelled or timed-out caller must not reset other active RPCs.
             pending.retain(|_, call| !call.reply.is_closed());
             let mut timed_out = false;
@@ -399,7 +434,9 @@ impl Connection {
                 "Telegram connection timed out"
             );
             let deadline = pending.values().map(|p| p.deadline).min();
-            let wake = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+            let wake = deadline
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(30))
+                .min(heartbeat);
             tokio::select! {
                 item=rx.recv(),if pending.len()<32=>{
                     let Some(request)=item else{return Ok(())};
@@ -407,6 +444,7 @@ impl Connection {
                 }
                 packet=self.socket.receive()=>{
                     let events=timeout(Duration::from_secs(15),self.incoming(&packet?)).await??;
+                    last_received=Instant::now();
                     for event in events{
                         match event{
                             Event::Reply(id,reply)=>{
@@ -422,7 +460,7 @@ impl Connection {
                     }
                 }
                 _=sleep_until(wake)=>{
-                    if deadline.is_some(){continue}
+                    if deadline.is_some() || Instant::now()>=heartbeat {continue}
                     if media {return Ok(())}
                     let mut ping=0xf3427b8cu32.to_le_bytes().to_vec();
                     ping.extend(random_id().to_le_bytes());ping.extend(75i32.to_le_bytes());
@@ -451,7 +489,7 @@ impl Connection {
                 Ok(())
             }
             Err(err) => {
-                let _ = call.reply.send(Err(anyhow::anyhow!("{err}")));
+                let _ = call.reply.send(Err(copy_failure(&err)));
                 Err(err)
             }
         }
@@ -541,10 +579,16 @@ impl Link {
                     .await;
                     if let Err(error) = result {
                         for (_, call) in pending {
-                            let _ = call.reply.send(Err(anyhow::anyhow!("{error}")));
+                            let _ = call.reply.send(Err(copy_failure(&error)));
                         }
-                        if !media && store.data.lock().unwrap().home == dc {
-                            let _ = updates.try_send(Err(error));
+                        if !media
+                            && store.data.lock().unwrap().home == dc
+                            && let Err(mpsc::error::TrySendError::Full(_)) =
+                                updates.try_send(Err(error))
+                        {
+                            store
+                                .missed_updates
+                                .store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
                 }
@@ -651,6 +695,58 @@ mod tests {
     }
     fn rpc(id: i64, body: &[u8]) -> Vec<u8> {
         [&0xf35c6d01u32.to_le_bytes()[..], &id.to_le_bytes(), body].concat()
+    }
+    #[tokio::test]
+    async fn idle_connection_requires_inbound_traffic() -> Result<()> {
+        let (mut conn, _server, _rx) = pair().await?;
+        let (_tx, mut rx) = mpsc::channel(1);
+        tokio::time::pause();
+        let start = Instant::now();
+        let error = conn
+            .serve(&mut rx, &mut HashMap::new(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Telegram heartbeat timeout");
+        assert_eq!(start.elapsed().as_secs(), 75);
+        assert!(transient(&error));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn stress_multiplexed_rpc_order_and_cancellation() -> Result<()> {
+        let (mut conn, mut server, _rx) = pair().await?;
+        let (link, mut rx) = Link::channel();
+        let worker =
+            tokio::spawn(async move { conn.serve(&mut rx, &mut HashMap::new(), false).await });
+        timeout(Duration::from_secs(30), async {
+            let mut id = ((now().as_secs() as i64) << 32) + 1;
+            for round in 0..128i32 {
+                let mut batch = vec![];
+                for index in 0..32 {
+                    let body = (round * 32 + index).to_le_bytes().to_vec();
+                    batch.push((body.clone(), link.enqueue(body).await?));
+                }
+                let mut packets = vec![];
+                for _ in 0..32 {
+                    let msg = read_request(&mut server).await?;
+                    packets.push(rpc(msg.msg_id, &msg.body));
+                }
+                drop(batch.remove(3));
+                let mut frames = vec![];
+                for packet in packets.iter().rev() {
+                    frames.extend(server_packet(id, packet)?);
+                    id += 4;
+                }
+                server.write_all(&frames).await?;
+                for (expected, reply) in batch {
+                    assert_eq!(reply.await??, expected);
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        drop(link);
+        worker.await??;
+        Ok(())
     }
     #[tokio::test]
     async fn routes_reversed_container_and_cancelled_reply() -> Result<()> {

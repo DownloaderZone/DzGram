@@ -277,6 +277,10 @@ impl Client {
         })
     }
 
+    fn flush_session<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.flush_session().await })
+    }
     fn close<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move { c.close().await })

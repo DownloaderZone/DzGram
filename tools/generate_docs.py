@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "docs/python.md"
 GUIDES = {
     "Client": "Open with `await Client.open(...)`. Use a separate session per account. "
+              "`await app.flush_session()` saves update positions while keeping the file locked. "
               "Call `await app.close()` in `finally` to save state and release the lock. "
               "`NativeClient` is an alias for `Client`.",
     "Message": "Returned by send and history methods and `next_message()`. Dates are Unix seconds. "

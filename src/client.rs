@@ -99,6 +99,8 @@ pub(crate) struct Inbox {
     pub pending: VecDeque<V>,
     catch_up: bool,
     checkpoint: Option<V>,
+    channel_page: VecDeque<V>,
+    channel_checkpoint: Option<(i64, i32, bool)>,
 }
 struct Inner {
     api: i32,
@@ -154,7 +156,7 @@ impl Client {
             api_id > 0 && !api_hash.trim().is_empty(),
             "invalid API credentials"
         );
-        let store = Arc::new(Store::open(path)?);
+        let store = Arc::new(tokio::task::spawn_blocking(move || Store::open(path)).await??);
         let (tx, rx) = mpsc::channel(1024);
         Ok(Self(Arc::new(Inner {
             api: api_id,
@@ -174,11 +176,20 @@ impl Client {
                 pending: VecDeque::new(),
                 catch_up: true,
                 checkpoint: None,
+                channel_page: VecDeque::new(),
+                channel_checkpoint: None,
             }),
         })))
     }
     pub fn raw(&self) -> &Self {
         self
+    }
+    /// Persist session keys, peers and update positions without releasing the lock.
+    /// An in-memory client has no file to write.
+    pub async fn flush_session(&self) -> Result<()> {
+        ensure!(!*self.0.stop.borrow(), "client closed");
+        let store = self.0.store.clone();
+        tokio::task::spawn_blocking(move || store.save(false)).await?
     }
     /// Shut down all clones, save session state and release the file lock.
     /// The Telegram session remains authorized.
@@ -187,7 +198,8 @@ impl Client {
         self.0.transfers.close();
         self.0.links.lock().unwrap().clear();
         self.0.media.lock().unwrap().clear();
-        self.0.store.save(true)
+        let store = self.0.store.clone();
+        tokio::task::spawn_blocking(move || store.save(true)).await?
     }
     pub(crate) fn home(&self) -> i32 {
         self.0.store.data.lock().unwrap().home
@@ -270,6 +282,16 @@ impl Client {
     }
     fn remember(&self, v: &V) {
         let mut data = self.0.store.data.lock().unwrap();
+        for dialog in list(&v["dialogs"]) {
+            if let (Some(id), Some(pts)) = (
+                dialog["peer"]["channel_id"].as_i64(),
+                dialog["pts"].as_i64().and_then(|p| i32::try_from(p).ok()),
+            ) && id > 0
+                && pts > 0
+            {
+                data.channel_pts.entry(id).or_insert(pts);
+            }
+        }
         for p in list(&v["users"])
             .iter()
             .chain(list(&v["chats"]))
@@ -513,15 +535,26 @@ impl Client {
         *state = Login::Idle;
         Ok(())
     }
+    // Only retry read-only synchronization calls. A failed send may already
+    // have been accepted by Telegram and must not be replayed here.
+    async fn sync_query(&self, query: V) -> Result<V> {
+        for delay in [1, 2, 4] {
+            match self.invoke(&query).await {
+                Err(e) if crate::wire::transient(&e) => self.wait_for_transfer(delay).await?,
+                result => return result,
+            }
+        }
+        self.invoke(&query).await
+    }
     async fn recover(&self, inbox: &mut Inbox) -> Result<()> {
         let state = self.0.store.data.lock().unwrap().updates.clone();
         let Some(state) = state else {
-            let current = self.invoke(&json!({"_":"updates.getState"})).await?;
+            let current = self.sync_query(json!({"_":"updates.getState"})).await?;
             self.0.store.data.lock().unwrap().updates = Some(current);
             inbox.catch_up = false;
             return Ok(());
         };
-        let diff=self.invoke(&json!({"_":"updates.getDifference","pts":state["pts"],"date":state["date"],"qts":state["qts"]})).await?;
+        let diff=self.sync_query(json!({"_":"updates.getDifference","pts":state["pts"],"date":state["date"],"qts":state["qts"]})).await?;
         let mut next = state;
         match kind(&diff) {
             "updates.differenceEmpty" => {
@@ -529,7 +562,10 @@ impl Client {
                 next["seq"] = diff["seq"].clone();
             }
             "updates.differenceTooLong" => {
-                next["pts"] = diff["pts"].clone();
+                let current = self.sync_query(json!({"_":"updates.getState"})).await?;
+                self.0.store.data.lock().unwrap().updates = Some(current);
+                inbox.catch_up = false;
+                bail!("account update history expired; refresh dialogs and history")
             }
             "updates.difference" | "updates.differenceSlice" => {
                 next = if diff["state"].is_null() {
@@ -552,11 +588,159 @@ impl Client {
         inbox.catch_up = kind(&diff) == "updates.differenceSlice";
         Ok(())
     }
+    // Keep the triggering update at the head until the difference page has
+    // been delivered. Cancellation during the RPC must leave the gap intact.
+    async fn channel_gap(&self, inbox: &mut Inbox) -> Result<bool> {
+        let Some(update) = inbox.pending.front() else {
+            return Ok(false);
+        };
+        let marker = kind(update) == "updateChannelTooLong";
+        let Some(id) = update["channel_id"]
+            .as_i64()
+            .or_else(|| update["message"]["peer_id"]["channel_id"].as_i64())
+            .filter(|id| (1..=i64::MAX - CHANNEL).contains(id))
+        else {
+            return Ok(false);
+        };
+        let pts = update["pts"].as_i64().and_then(|v| i32::try_from(v).ok());
+        let count = update["pts_count"].as_i64().unwrap_or(0);
+        if !marker && (pts.is_none() || count <= 0) {
+            return Ok(false);
+        }
+        let previous = self
+            .0
+            .store
+            .data
+            .lock()
+            .unwrap()
+            .channel_pts
+            .get(&id)
+            .copied();
+        if let Some(current) = pts {
+            if previous.is_some_and(|p| current <= p) {
+                inbox.pending.pop_front();
+                return Ok(true);
+            }
+            if !marker && previous.is_none_or(|p| i64::from(current) - count == i64::from(p)) {
+                self.0
+                    .store
+                    .data
+                    .lock()
+                    .unwrap()
+                    .channel_pts
+                    .insert(id, current);
+                return Ok(false);
+            }
+        }
+        let Some(previous) = previous else {
+            inbox.pending.pop_front();
+            if let Some(current) = pts {
+                self.0
+                    .store
+                    .data
+                    .lock()
+                    .unwrap()
+                    .channel_pts
+                    .insert(id, current);
+            }
+            bail!("channel {id} has no checkpoint; refresh dialogs and history")
+        };
+        let peer = self.peer_ref(PeerId(-CHANNEL - id));
+        if peer.hash == 0 {
+            inbox.pending.pop_front();
+            bail!("missing channel {id} access hash; resolve the channel and refresh history")
+        }
+        let result = self
+            .sync_query(
+                json!({"_":"updates.getChannelDifference","channel":peer.channel(),
+            "filter":{"_":"channelMessagesFilterEmpty"},"pts":previous,"limit":100}),
+            )
+            .await;
+        let diff = match result {
+            Err(error)
+                if matches!(
+                    error.to_string().as_str(),
+                    "400 CHANNEL_PRIVATE" | "400 CHANNEL_INVALID" | "403 CHANNEL_PRIVATE"
+                ) =>
+            {
+                inbox.pending.pop_front();
+                return Err(error.context(format!("channel {id} inaccessible; refresh dialogs")));
+            }
+            result => result?,
+        };
+        let next = match kind(&diff) {
+            "updates.channelDifferenceTooLong" => {
+                let current = i32::try_from(num(&diff["dialog"]["pts"])?)?;
+                ensure!(current >= previous, "invalid channel checkpoint");
+                self.0
+                    .store
+                    .data
+                    .lock()
+                    .unwrap()
+                    .channel_pts
+                    .insert(id, current);
+                inbox.pending.pop_front();
+                bail!("channel {id} update history expired; refresh channel history")
+            }
+            "updates.channelDifference" | "updates.channelDifferenceEmpty" => {
+                i32::try_from(num(&diff["pts"])?)?
+            }
+            _ => bail!("unexpected channel difference response"),
+        };
+        let done = diff["final"] == true;
+        if next < previous || (next == previous && !(marker && done)) {
+            inbox.pending.pop_front();
+            bail!("channel {id} recovery made no progress; refresh channel history")
+        }
+        if !done && !marker {
+            inbox
+                .pending
+                .push_front(json!({"_":"updateChannelTooLong","channel_id":id}));
+        }
+        inbox.channel_page.extend(
+            list(&diff["new_messages"])
+                .iter()
+                .map(|m| json!({"_":"updateNewChannelMessage","message":m})),
+        );
+        inbox
+            .channel_page
+            .extend(list(&diff["other_updates"]).iter().cloned());
+        inbox.channel_checkpoint = Some((id, next, marker && done));
+        Ok(true)
+    }
+    /// Read the next update, recovering account and known channel gaps.
+    /// A reported expired history requires an application-level refresh.
     pub async fn next_update(&self) -> Result<Update> {
         let mut inbox = self.0.inbox.lock().await;
         let mut stop = self.0.stop.subscribe();
         loop {
             ensure!(!*stop.borrow(), "client closed");
+            let recovered = inbox.channel_page.pop_front();
+            if inbox.channel_page.is_empty()
+                && let Some((channel, pts, remove_marker)) = inbox.channel_checkpoint.take()
+            {
+                self.0
+                    .store
+                    .data
+                    .lock()
+                    .unwrap()
+                    .channel_pts
+                    .insert(channel, pts);
+                if remove_marker {
+                    inbox.pending.pop_front();
+                }
+            }
+            if let Some(update) = recovered {
+                return Ok(update);
+            }
+            if self
+                .0
+                .store
+                .missed_updates
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                inbox.catch_up = true;
+            }
             if inbox.pending.is_empty() {
                 if let Some(next) = inbox.checkpoint.take() {
                     self.0.store.data.lock().unwrap().updates = Some(next)
@@ -565,6 +749,9 @@ impl Client {
                     self.recover(&mut inbox).await?;
                     continue;
                 }
+            }
+            if self.channel_gap(&mut inbox).await? {
+                continue;
             }
             if let Some(update) = inbox.pending.pop_front() {
                 let mut data = self.0.store.data.lock().unwrap();
@@ -619,6 +806,229 @@ impl Client {
 mod tests {
     use super::*;
     use crate::InputMessage;
+    #[tokio::test]
+    async fn phone_login_handles_invalid_code_and_password_challenge() -> Result<()> {
+        for two_step in [true, false] {
+            let client = Client::open(1, "test".into(), None).await?;
+            let link = Link::fixture(move |q| match kind(&q) {
+                "updates.getState" => bail!("401 AUTH_KEY_UNREGISTERED"),
+                "auth.sendCode" => Ok(
+                    json!({"_":"auth.sentCode","type":{"_":"auth.sentCodeTypeApp","length":5},"phone_code_hash":"fixture"}),
+                ),
+                "auth.signIn" => {
+                    assert_eq!(q["phone_code_hash"], "fixture");
+                    if q["phone_code"] != "12345" {
+                        bail!("400 PHONE_CODE_INVALID")
+                    }
+                    if two_step {
+                        bail!("401 SESSION_PASSWORD_NEEDED")
+                    }
+                    Ok(
+                        json!({"_":"auth.authorization","user":{"_":"user","id":12,"self":true,"first_name":"Test"}}),
+                    )
+                }
+                other => bail!("unexpected {other}"),
+            });
+            client.0.links.lock().unwrap().insert(2, Arc::new(link));
+            client.send_code("+15550100").await?;
+            assert_eq!(
+                client.sign_in("00000").await.unwrap_err().to_string(),
+                "400 PHONE_CODE_INVALID"
+            );
+            assert_eq!(client.sign_in("12345").await?, !two_step);
+            assert_eq!(client.me(), (!two_step).then_some(PeerId(12)));
+            assert!(matches!(*client.0.login.lock().await, Login::Password) == two_step);
+            assert!(client.sign_in("12345").await.is_err());
+            client.close().await?;
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn overflow_forces_recovery_even_when_disconnect_cannot_be_queued() -> Result<()> {
+        let client = Client::open(1, "test".into(), None).await?;
+        client.0.inbox.lock().await.catch_up = false;
+        {
+            let mut state = client.0.store.data.lock().unwrap();
+            state.me = Some(9);
+            state.updates = Some(json!({"pts":10,"qts":0,"date":1}));
+        }
+        let link = Link::fixture(|q| {
+            assert_eq!(kind(&q), "updates.getDifference");
+            Ok(
+                json!({"_":"updates.difference","new_messages":[],"new_encrypted_messages":[],
+                "other_updates":[{"_":"updateDeleteMessages","messages":[1],"pts":11,"pts_count":1}],
+                "users":[],"chats":[],"state":{"_":"updates.state","pts":11,"qts":0,"seq":2,"date":4,"unread_count":0}}),
+            )
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        while client
+            .0
+            .tx
+            .try_send(Ok(json!({"_":"updateConfig"})))
+            .is_ok()
+        {}
+        client
+            .0
+            .store
+            .missed_updates
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(client.next_update().await?["pts"], 11);
+        assert_eq!(kind(&client.next_update().await?), "updateConfig");
+        client.close().await
+    }
+    #[tokio::test]
+    async fn lost_upload_reply_retries_same_part_and_never_replays_send() -> Result<()> {
+        let client = Client::open_with_window(1, "test".into(), None, 1).await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("data");
+        std::fs::write(&path, b"test")?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = calls.clone();
+        let mut first = None;
+        let link = Link::fixture(move |q| match kind(&q) {
+            "upload.saveFilePart" => {
+                if let Some(old) = first.as_ref() {
+                    assert_eq!(old, &q);
+                    Ok(json!({"_":"boolTrue"}))
+                } else {
+                    first = Some(q);
+                    bail!("Telegram disconnected")
+                }
+            }
+            "messages.sendMedia" => {
+                sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                bail!("Telegram disconnected")
+            }
+            other => bail!("unexpected {other}"),
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let error = client
+            .send_file("me", &path, "", false)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Telegram disconnected");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        client.close().await
+    }
+    #[tokio::test]
+    async fn expired_history_reports_loss_before_continuing() -> Result<()> {
+        let client = Client::open(1, "test".into(), None).await?;
+        {
+            let mut state = client.0.store.data.lock().unwrap();
+            state.me = Some(9);
+            state.updates = Some(json!({"pts":10,"qts":0,"date":1}));
+        }
+        let link = Link::fixture(|q| match kind(&q) {
+            "updates.getDifference" => Ok(json!({"_":"updates.differenceTooLong","pts":50})),
+            "updates.getState" => {
+                Ok(json!({"_":"updates.state","pts":51,"date":3,"qts":0,"seq":1,"unread_count":0}))
+            }
+            _ => bail!("unexpected call"),
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        assert!(
+            client
+                .next_update()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("expired")
+        );
+        client
+            .0
+            .tx
+            .try_send(Ok(
+                json!({"_":"updateDeleteMessages","messages":[1],"pts":52,"pts_count":1}),
+            ))
+            .unwrap();
+        assert_eq!(client.next_update().await?["pts"], 52);
+        client.close().await
+    }
+    #[tokio::test]
+    async fn channel_pages_survive_cancellation_and_persist_only_after_delivery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("channel.dzsession");
+        let client = Client::open(1, "test".into(), Some(path.clone())).await?;
+        client.remember(&json!({"chats":[{"_":"channel","id":77,"access_hash":88}],
+            "dialogs":[{"peer":{"_":"peerChannel","channel_id":77},"pts":10}]}));
+        let (link, mut requests) = Link::channel();
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let event = json!({"_":"updateDeleteChannelMessages","channel_id":77,"pts":14,"pts_count":1,"messages":[9]});
+        client.0.tx.try_send(Ok(event.clone())).unwrap();
+        let reader = client.clone();
+        let task = tokio::spawn(async move { reader.next_update().await });
+        let (_, reply) = tokio::time::timeout(std::time::Duration::from_secs(3), requests.recv())
+            .await?
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(reply.is_closed());
+        let fixture = Link::fixture(|query| {
+            assert_eq!(kind(&query), "updates.getChannelDifference");
+            assert_eq!(query["channel"]["access_hash"], 88);
+            match num(&query["pts"])? {
+                10 => Ok(
+                    json!({"_":"updates.channelDifference","pts":12,"new_messages":[
+                    {"_":"message","id":7,"date":1,"message":"one","peer_id":{"_":"peerChannel","channel_id":77}},
+                    {"_":"message","id":8,"date":2,"message":"two","peer_id":{"_":"peerChannel","channel_id":77}}],
+                    "other_updates":[],"chats":[],"users":[]}),
+                ),
+                12 => Ok(
+                    json!({"_":"updates.channelDifference","pts":14,"final":true,"new_messages":[],
+                    "other_updates":[{"_":"updateDeleteChannelMessages","channel_id":77,"pts":14,"pts_count":1,"messages":[9]}],
+                    "chats":[],"users":[]}),
+                ),
+                _ => bail!("unexpected checkpoint"),
+            }
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(fixture));
+        assert_eq!(client.next_message().await?.text(), "one");
+        assert_eq!(client.0.store.data.lock().unwrap().channel_pts[&77], 10);
+        assert_eq!(client.next_message().await?.text(), "two");
+        assert_eq!(client.0.store.data.lock().unwrap().channel_pts[&77], 12);
+        assert_eq!(client.next_update().await?, event);
+        client
+            .0
+            .tx
+            .try_send(Ok(json!({"_":"updateConfig"})))
+            .unwrap();
+        assert_eq!(kind(&client.next_update().await?), "updateConfig");
+        client.close().await?;
+        let reopened = Client::open(1, "hash".into(), Some(path)).await?;
+        assert_eq!(reopened.0.store.data.lock().unwrap().channel_pts[&77], 14);
+        reopened.close().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_retries_disconnects_but_surfaces_login_errors() -> Result<()> {
+        let client = Client::open(1, "test".into(), None).await?;
+        let mut calls = 0;
+        let link = Link::fixture(move |_| {
+            calls += 1;
+            if calls <= 3 {
+                bail!("Telegram disconnected")
+            }
+            if calls == 4 {
+                return Ok(json!({"_":"boolTrue"}));
+            }
+            bail!("401 SESSION_REVOKED")
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            client.sync_query(json!({"_":"updates.getState"})).await?,
+            true
+        );
+        assert_eq!(start.elapsed().as_secs(), 7);
+        let err = client
+            .sync_query(json!({"_":"updates.getState"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "401 SESSION_REVOKED");
+        assert_eq!(start.elapsed().as_secs(), 7);
+        client.close().await
+    }
     #[tokio::test]
     async fn media_pool_reuses_links_and_stripes_both_directions() -> Result<()> {
         const MIB: usize = 1 << 20;

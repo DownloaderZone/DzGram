@@ -10,6 +10,7 @@ MTProto 2.0 packet packing and verification. DzGram implements Telegram's key
 exchange and two-step verification with RustCrypto primitives and OS randomness.
 The handshake accepts the pinned Telegram production key and DH group.
 This implementation is experimental. Test with a separate account before deployment.
+See [recovery and deployment](docs/operations.md) for failure handling and release checks.
 
 ## Rust
 
@@ -266,13 +267,15 @@ by 30 ms. Actual Telegram throughput also depends on routing and server limits.
   `.dzsession` file containing **unencrypted authorization keys**. Keep it in
   a private directory. Only one client may open the file at a time. `close()`
   saves peer and update state and releases the lock. It does not log out.
+  Use `await app.flush_session()` to save a checkpoint without closing.
 - Sessions created by `3.0.0a2` and later remain compatible. Use a fresh path for older
   `.dzsession` files, Pyrogram SQLite sessions and session strings.
 - `dzgram.LAYER` matches the [Telegram schema](src/api.tl).
   `invoke_raw` takes a serialized TL function and returns raw response bytes.
 - The client uses direct IPv4 TCP connections to production datacenters.
-  Account update recovery uses `updates.getDifference`;
-  channel-specific gap recovery and CDN redirects are not implemented.
+  Account update recovery uses `updates.getDifference`. Known channel gaps
+  use `updates.getChannelDifference` when the client has a saved position
+  and access hash. CDN redirects remain unsupported.
 - For the previous Python implementation, including `Client("name")`, filters,
   decorators, plugins and generated Python TL classes, use the
   [dev branch](https://github.com/DownloaderZone/DzGram/tree/dev).

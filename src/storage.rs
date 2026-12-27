@@ -15,6 +15,8 @@ pub struct State {
     pub peers: HashMap<i64, Value>,
     pub me: Option<i64>,
     pub updates: Option<Value>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub channel_pts: HashMap<i64, i32>,
 }
 impl State {
     pub fn keys_present(&self, dc: i32) -> bool {
@@ -22,6 +24,7 @@ impl State {
     }
 }
 pub struct Store {
+    pub missed_updates: std::sync::atomic::AtomicBool,
     pub data: Mutex<State>,
     pub media_routes: Mutex<HashMap<i32, SocketAddrV4>>,
     file: Mutex<Option<(PathBuf, File)>>,
@@ -56,12 +59,19 @@ impl Store {
                         data.version == 1 && (1..=5).contains(&data.home),
                         "unsupported session"
                     );
-                    for (key, _) in data.keys.values() {
+                    for (&dc, (key, _)) in &data.keys {
                         ensure!(
-                            tl::bytes(&Value::String(key.clone()))?.len() == 256,
+                            (1..=5).contains(&dc)
+                                && tl::bytes(&Value::String(key.clone()))?.len() == 256,
                             "invalid session key"
                         )
                     }
+                    ensure!(
+                        data.channel_pts
+                            .iter()
+                            .all(|(&id, &pts)| id > 0 && pts >= 0),
+                        "invalid channel checkpoint"
+                    );
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -69,6 +79,7 @@ impl Store {
             file = Some((path, lock))
         }
         Ok(Self {
+            missed_updates: false.into(),
             data: Mutex::new(data),
             media_routes: Mutex::default(),
             file: Mutex::new(file),
@@ -96,6 +107,8 @@ impl Store {
             serde_json::to_writer(&mut tmp, &*self.data.lock().unwrap())?;
             tmp.as_file().sync_all()?;
             tmp.persist(path)?;
+            #[cfg(unix)]
+            File::open(path.parent().context("missing session parent")?)?.sync_all()?;
             if release {
                 guard.take();
             }

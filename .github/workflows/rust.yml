@@ -4,6 +4,7 @@ on:
   push:
     branches: [rust]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,16 +27,21 @@ jobs:
           path: target/doc/
 
   native:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.14"]
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
       - run: rustup update stable --no-self-update
       - run: rustup default stable
       - run: rustup component add clippy rustfmt

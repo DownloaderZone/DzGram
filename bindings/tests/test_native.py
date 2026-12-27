@@ -67,9 +67,13 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             path = Path(tmp) / "test.dzsession"
             client = await Client.open(1, "hash", path)
             self.assertIsInstance(client, Client)
+            await client.flush_session()
+            self.assertTrue(path.is_file())
             with self.assertRaisesRegex(RuntimeError, "in use"):
                 await Client.open(1, "hash", path)
             await client.close()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                await client.flush_session()
             self.assertTrue(path.is_file())
             reopened = await Client.open(1, "hash", path)
             await reopened.close()
