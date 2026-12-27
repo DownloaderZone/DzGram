@@ -127,7 +127,10 @@ The first sends and deletes one temporary file in Saved Messages. The
 second reads up to 36 public documents (512 MiB total plus one direct
 comparison) from Telegram announcement channels. It passes only if a CDN
 redirect was verified and a second download from the origin has the same
-SHA-256. Telegram controls redirect eligibility.
+SHA-256. Telegram controls redirect eligibility. Public-media staging
+allows two additional read retries with a combined wait budget of 600
+seconds. Longer waits stop the run. Ordinary file-part retries retain
+their 30-second limit.
 
 ```sh
 cargo test --release --locked --lib staging::live_interruption -- --ignored --exact --nocapture

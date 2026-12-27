@@ -77,7 +77,7 @@ impl Chunk {
         }
     }
 }
-pub(crate) fn flood_wait(e: &anyhow::Error) -> Option<u64> {
+pub(crate) fn flood_wait_seconds(e: &anyhow::Error) -> Option<u64> {
     // Transport-level rate limits carry no retry interval.
     if matches!(
         e.downcast_ref::<crate::TelegramError>(),
@@ -91,7 +91,10 @@ pub(crate) fn flood_wait(e: &anyhow::Error) -> Option<u64> {
     text.strip_prefix("FLOOD_WAIT_")?
         .parse::<u64>()
         .ok()
-        .filter(|n| (1..=30).contains(n))
+        .filter(|n| *n > 0)
+}
+fn flood_wait(e: &anyhow::Error) -> Option<u64> {
+    flood_wait_seconds(e).filter(|n| *n <= 30)
 }
 fn part_delay(error: &anyhow::Error, attempts: u8) -> Option<u64> {
     flood_wait(error).or_else(|| crate::wire::transient(error).then(|| 1 << attempts.min(2)))
@@ -479,6 +482,10 @@ mod tests {
     #[test]
     fn rate_limit_backoff_is_bounded() {
         use crate::TelegramError::{Rpc, Transport};
+        let long =
+            anyhow::anyhow!(Rpc(420, "FLOOD_WAIT_215".into())).context("public channel history");
+        assert_eq!(flood_wait_seconds(&long), Some(215));
+        assert_eq!(part_delay(&long, 0), None);
         for (error, delay) in [
             (Transport(-429), Some(30)),
             (Rpc(420, "FLOOD_WAIT_1".into()), Some(1)),

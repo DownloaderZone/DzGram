@@ -72,7 +72,63 @@ async fn transfer(app: &Client, root: &Path) -> Result<()> {
     println!("Test message deletion verified");
     outcome
 }
+// Read-only staging requests share a single wait budget for the entire run.
+// Never shorten a server-specified delay to fit the remaining budget.
+struct Cooldown {
+    remaining: u64,
+    retries: u8,
+}
+impl Cooldown {
+    async fn read<T, F: std::future::Future<Output = Result<T>>>(
+        &mut self,
+        app: &Client,
+        mut request: impl FnMut() -> F,
+    ) -> Result<T> {
+        loop {
+            let error = match request().await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let Some(delay) = crate::media::flood_wait_seconds(&error)
+                .and_then(|n| n.checked_add(1))
+                .filter(|&n| n <= self.remaining && self.retries > 0)
+            else {
+                return Err(error);
+            };
+            self.remaining -= delay;
+            self.retries -= 1;
+            println!("Respecting Telegram cooldown: {delay}s");
+            app.wait_for_transfer(delay).await?;
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn staging_wait_budget() -> Result<()> {
+    let app = Client::open(1, "test".into(), None).await?;
+    let mut budget = Cooldown {
+        remaining: 300,
+        retries: 2,
+    };
+    let start = tokio::time::Instant::now();
+    let mut calls = 0;
+    let result: Result<()> = budget
+        .read(&app, || {
+            calls += 1;
+            std::future::ready(Err(
+                crate::TelegramError::Rpc(420, "FLOOD_WAIT_215".into()).into()
+            ))
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(calls, 2);
+    assert_eq!(start.elapsed().as_secs(), 216);
+    app.close().await
+}
 async fn cdn(app: &Client, root: &Path) -> Result<()> {
+    let mut budget = Cooldown {
+        remaining: 600,
+        retries: 2,
+    };
     let path = root.join("public.bin");
     let mut total = 0;
     let mut tested = 0;
@@ -80,18 +136,10 @@ async fn cdn(app: &Client, root: &Path) -> Result<()> {
         if tested >= 36 {
             break;
         }
-        let mut retries = 0;
-        let history = loop {
-            match app.history(name, 60).await {
-                Err(e) if retries < 2 && crate::media::flood_wait(&e).is_some() => {
-                    let wait = crate::media::flood_wait(&e).unwrap();
-                    println!("Respecting {wait}s Telegram wait for @{name}");
-                    app.wait_for_transfer(wait + 1).await?;
-                    retries += 1;
-                }
-                result => break result.context("public channel history")?,
-            }
-        };
+        let history = budget
+            .read(app, || app.history(name, 60))
+            .await
+            .context("public channel history")?;
         println!("Checking public documents in @{name}");
         for msg in history {
             let Some(size) = msg.media().and_then(|m| m["document"]["size"].as_u64()) else {
@@ -103,7 +151,9 @@ async fn cdn(app: &Client, root: &Path) -> Result<()> {
             total += size;
             tested += 1;
             ensure!(
-                msg.download_with_window(&path, Some(1)).await?,
+                budget
+                    .read(app, || msg.download_with_window(&path, Some(1)))
+                    .await?,
                 "missing public file"
             );
             ensure!(path.metadata()?.len() == size, "unexpected length");
@@ -113,7 +163,9 @@ async fn cdn(app: &Client, root: &Path) -> Result<()> {
                 std::fs::remove_file(&path)?;
                 ORIGIN_ONLY.store(true, Relaxed);
                 ensure!(
-                    msg.download_with_window(&path, Some(1)).await?,
+                    budget
+                        .read(app, || msg.download_with_window(&path, Some(1)))
+                        .await?,
                     "missing origin file"
                 );
                 ensure!(digest(&path)? == hash, "origin comparison failed");
