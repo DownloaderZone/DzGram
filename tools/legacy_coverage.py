@@ -24,8 +24,10 @@ def signature(node):
     for index, (param, default) in enumerate(zip(positional, defaults)):
         if index == 0 and param.arg == "self":
             continue
-        result.append((param.arg, "/" if index < len(args.posonlyargs) else "",
-                       ast.unparse(default) if default else None))
+        value = ast.unparse(default) if default else None
+        if value and value.startswith("pyrogram.enums."):
+            value = value.removeprefix("pyrogram.")
+        result.append((param.arg, "/" if index < len(args.posonlyargs) else "", value))
     if args.vararg:
         result.append((args.vararg.arg, "*args", None))
     for param, default in zip(args.kwonlyargs, args.kw_defaults):

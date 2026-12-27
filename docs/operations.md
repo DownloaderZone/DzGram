@@ -60,6 +60,20 @@ saves positions, even if a handler failed. Reconcile failures against
 history. Flushing per message has disk overhead; batching increases the
 number of messages that can replay after a crash.
 
+The callback dispatcher advances the stream independently of handler success.
+Use the direct consumer above when a durable write must precede the next read.
+Handlers for different updates may overlap. The reader pauses at 32 active
+callbacks and allows up to 32 more callbacks waiting in `listen()` or `ask()`.
+Set deadlines, match numeric user and chat IDs, and check authorization again
+before taking privileged actions. A matching listener consumes the update
+before normal handlers. Shutdown cancels outstanding callbacks and stops
+pending listeners. Keep cancellation cleanup short and avoid logging raw
+updates or exceptions containing user data.
+
+Rust wipes queued request bodies and login request strings on drop. Credentials
+can still exist in Python objects, response buffers and temporary copies.
+Limit process access and revoke credentials after any exposure.
+
 ## Failure handling
 
 - Downloads have a 4 GiB size limit and a 24-hour deadline, including time

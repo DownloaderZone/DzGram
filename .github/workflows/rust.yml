@@ -76,6 +76,8 @@ jobs:
           python -m pip install uv==0.14.0 maturin==1.17.1
           maturin sdist --manifest-path bindings/Cargo.toml --out "$RUNNER_TEMP/sdist"
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" "$RUNNER_TEMP"/sdist/dzgram-*.tar.gz
+          python tools/check_artifacts.py "$RUNNER_TEMP/sdist"
+          python tools/check_artifacts.py "$RUNNER_TEMP/wheels"
           for version in 3.11 3.12 3.13; do
             uv venv --no-project --python "$version" "$RUNNER_TEMP/$version"
             py="$RUNNER_TEMP/$version/bin/python"

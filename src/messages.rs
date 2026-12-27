@@ -492,27 +492,41 @@ impl Client {
     }
     pub async fn next_message(&self) -> Result<Message> {
         loop {
-            let mut u = self.next_update().await?;
-            let value = match kind(&u) {
-                "updateNewMessage" | "updateNewChannelMessage" => u["message"].take(),
-                "updateShortChatMessage" | "updateShortMessage" => {
-                    if u["chat_id"].is_number() {
-                        u["peer_id"] = json!({"_":"peerChat","chat_id":u["chat_id"]});
-                        u["from_id"] = json!({"_":"peerUser","user_id":u["from_id"]})
-                    } else {
-                        u["peer_id"] = json!({"_":"peerUser","user_id":u["user_id"]})
-                    }
-                    u["_"] = json!("message");
-                    u
-                }
-                _ => continue,
-            };
-            if let Some(m) = Message::from_value(self, value)
+            let u = self.next_update().await?;
+            if matches!(
+                kind(&u),
+                "updateNewMessage"
+                    | "updateNewChannelMessage"
+                    | "updateShortChatMessage"
+                    | "updateShortMessage"
+            ) && let Some(m) = self.update_message(u)
                 && !m.outgoing()
             {
                 return Ok(m);
             }
         }
+    }
+    pub fn update_message(&self, mut u: V) -> Option<Message> {
+        let value = match kind(&u) {
+            "updateNewMessage"
+            | "updateNewChannelMessage"
+            | "updateEditMessage"
+            | "updateEditChannelMessage"
+            | "updateBotNewBusinessMessage"
+            | "updateBotEditBusinessMessage" => u["message"].take(),
+            "updateShortChatMessage" | "updateShortMessage" => {
+                if u["chat_id"].is_number() {
+                    u["peer_id"] = json!({"_":"peerChat","chat_id":u["chat_id"]});
+                    u["from_id"] = json!({"_":"peerUser","user_id":u["from_id"]})
+                } else {
+                    u["peer_id"] = json!({"_":"peerUser","user_id":u["user_id"]})
+                }
+                u["_"] = json!("message");
+                u
+            }
+            _ => return None,
+        };
+        Message::from_value(self, value)
     }
     pub async fn send_message(
         &self,

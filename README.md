@@ -107,13 +107,44 @@ Telegram supplies a service message. `export_chat_invite_link` revokes the
 previous primary link. Omitting `invite_link` in bulk approval or decline
 applies the action to all pending requests for that chat.
 
-`3.0.0a15` implements 118 of the 357 legacy method names, with 83 matching
+`3.0.0a16` implements 160 of the 357 legacy method names, with 125 matching
 parameter lists. These figures exclude checks of return objects and behavior.
 `leave_chat` returns a boolean. `get_forum_topics` is an async iterator;
 topic creators and last messages expose summaries. Sticker and effect
 records expose file IDs and metadata. Use `dzgram.types.InputPhoneContact`
 for imports. Calls that modify chats, contacts or login sessions require
 the same care as actions in Telegram's own client.
+
+### Update handlers
+
+Register handlers before starting the dispatcher. `start()` requires an
+authorized session. `initialize()` only starts dispatch; it skips the login
+check. Use one dispatcher or one `next_message()` consumer per client.
+
+```python
+import asyncio
+from dzgram import Client, filters
+
+async def serve(api_id, api_hash, key):
+    async with await Client.open(api_id, api_hash, "bot.dzsession", session_key=key) as app:
+        @app.on_message(filters.incoming & filters.command("ping"))
+        async def ping(client, message):
+            await message.reply("pong")
+
+        await app.start()
+        await asyncio.Event().wait()
+```
+
+Handlers run in ascending group order for each update. Distinct updates can
+run concurrently. `ask` and `listen` consume the most specific matching
+reply. Give waits a timeout and constrain them to the expected user in
+shared chats. `stop()` closes the client; reopen with `Client.open()`.
+`on_disconnect` runs on client shutdown. Message and callback handlers
+receive DzGram objects. Other event handlers generally receive raw TL
+objects; `on_raw_update` also receives cached user and chat dictionaries.
+See [operating notes](docs/operations.md) for delivery guarantees.
+
+### Searching a chat
 
 ```python
 async with await Client.open(api_id, api_hash, "user.dzsession") as app:

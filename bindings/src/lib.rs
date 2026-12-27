@@ -248,7 +248,7 @@ impl From<&dzgram::Peer> for Dialog {
     }
 }
 
-#[pyclass(frozen, module = "dzgram")]
+#[pyclass(frozen, dict, module = "dzgram")]
 struct Message(dzgram::Message);
 
 #[pymethods]
@@ -320,23 +320,204 @@ impl Message {
     }
 }
 
-#[pyclass(frozen, module = "dzgram")]
+#[pyclass(frozen, dict, module = "dzgram")]
 struct Client(Arc<dzgram::Client>);
 
 #[pymethods]
 impl Client {
+    #[classattr]
+    fn ask(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "ask")
+    }
+    #[classattr]
+    fn listen(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "listen")
+    }
+    #[classattr]
+    fn wait_for_message(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "wait_for_message")
+    }
+    #[classattr]
+    fn wait_for_callback_query(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "wait_for_callback_query")
+    }
+    #[classattr]
+    fn get_many_listeners_matching_with_data(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "get_many_listeners_matching_with_data")
+    }
+    #[classattr]
+    fn get_many_listeners_matching_with_identifier_pattern(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "get_many_listeners_matching_with_identifier_pattern")
+    }
+    #[classattr]
+    fn get_listener_matching_with_data(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "get_listener_matching_with_data")
+    }
+    #[classattr]
+    fn get_listener_matching_with_identifier_pattern(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "get_listener_matching_with_identifier_pattern")
+    }
+    #[classattr]
+    fn register_next_step_handler(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "register_next_step_handler")
+    }
+    #[classattr]
+    fn remove_listener(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "remove_listener")
+    }
+    #[classattr]
+    fn stop_listener(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "stop_listener")
+    }
+    #[classattr]
+    fn stop_listening(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        listener(py, "stop_listening")
+    }
+    #[classattr]
+    fn add_handler(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "add_handler")
+    }
+    #[classattr]
+    fn remove_handler(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "remove_handler")
+    }
+    #[classattr]
+    fn initialize(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "initialize")
+    }
+    #[classattr]
+    fn terminate(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "terminate")
+    }
+    #[classattr]
+    fn start(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "start")
+    }
+    #[classattr]
+    fn stop(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "stop")
+    }
+    #[classattr]
+    fn run(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "run")
+    }
+    #[classattr]
+    fn connect(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "connect")
+    }
+    #[classattr]
+    fn disconnect(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "disconnect")
+    }
+    #[classattr]
+    fn on_message(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_message")
+    }
+    #[classattr]
+    fn on_raw_update(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_raw_update")
+    }
+    #[classattr]
+    fn on_disconnect(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_disconnect")
+    }
+    #[classattr]
+    fn on_edited_message(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_edited_message")
+    }
+    #[classattr]
+    fn on_deleted_messages(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_deleted_messages")
+    }
+    #[classattr]
+    fn on_callback_query(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_callback_query")
+    }
+    #[classattr]
+    fn on_chat_join_request(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_chat_join_request")
+    }
+    #[classattr]
+    fn on_chat_member_updated(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_chat_member_updated")
+    }
+    #[classattr]
+    fn on_chosen_inline_result(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_chosen_inline_result")
+    }
+    #[classattr]
+    fn on_inline_query(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_inline_query")
+    }
+    #[classattr]
+    fn on_bot_business_connection(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_bot_business_connection")
+    }
+    #[classattr]
+    fn on_bot_purchased_paid_media(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_bot_purchased_paid_media")
+    }
+    #[classattr]
+    fn on_managed_bot(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_managed_bot")
+    }
+    #[classattr]
+    fn on_message_reaction_count_updated(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_message_reaction_count_updated")
+    }
+    #[classattr]
+    fn on_message_reaction_updated(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_message_reaction_updated")
+    }
+    #[classattr]
+    fn on_poll(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_poll")
+    }
+    #[classattr]
+    fn on_pre_checkout_query(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_pre_checkout_query")
+    }
+    #[classattr]
+    fn on_shipping_query(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_shipping_query")
+    }
+    #[classattr]
+    fn on_story(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_story")
+    }
+    #[classattr]
+    fn on_user_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_user_status")
+    }
+    #[classattr]
+    fn on_widget_query(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "on_widget_query")
+    }
+    #[getter]
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+    fn _next_event<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move {
+            let update = c.next_update().await?;
+            let (users, chats) = c.update_peers(&update);
+            let raw = raw_result(serde_json::json!([update, users, chats]))?;
+            Ok((raw, c.update_message(update).map(Message)))
+        })
+    }
     fn __aenter__<'a>(slf: Py<Self>, py: Python<'a>) -> Awaitable<'a> {
         run(py, async move { Ok(slf) })
     }
     fn __aexit__<'a>(
-        &self,
+        slf: &Bound<'a, Self>,
         py: Python<'a>,
         exc_type: &Bound<'a, PyAny>,
         exc: &Bound<'a, PyAny>,
         tb: &Bound<'a, PyAny>,
     ) -> Awaitable<'a> {
         let _ = (exc_type, exc, tb);
-        self.close(py)
+        handler(py, "close")?.bind(py).call1((slf,))
     }
     #[staticmethod]
     #[pyo3(signature=(api_id, api_hash, session=None, *, transfer_window=16, media_connections=8, session_key=None))]
@@ -377,7 +558,11 @@ impl Client {
         let c = self.0.clone();
         run(py, async move { c.flush_session().await })
     }
-    fn close<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+    #[classattr]
+    fn close(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "close")
+    }
+    fn _close<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move { c.close().await })
     }
@@ -1859,10 +2044,21 @@ impl Client {
             }))
         })
     }
-    fn next_message<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+    #[classattr]
+    fn next_message(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        handler(py, "next_message")
+    }
+    fn _next_message<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move { Ok(Message(c.next_message().await?)) })
     }
+}
+
+fn handler(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    Ok(py.import("dzgram.handlers")?.getattr(name)?.unbind())
+}
+fn listener(py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+    Ok(py.import("dzgram.listeners")?.getattr(name)?.unbind())
 }
 
 #[pymodule]

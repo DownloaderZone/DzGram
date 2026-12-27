@@ -592,9 +592,13 @@ impl Connection {
         }
     }
 }
-type Request = (Vec<u8>, oneshot::Sender<Result<Vec<u8>>>);
+// A queued call can outlive its caller after cancellation or a disconnect.
+type Request = (
+    zeroize::Zeroizing<Vec<u8>>,
+    oneshot::Sender<Result<Vec<u8>>>,
+);
 struct Pending {
-    body: Vec<u8>,
+    body: zeroize::Zeroizing<Vec<u8>>,
     reply: oneshot::Sender<Result<Vec<u8>>>,
     deadline: Instant,
     retries: u8,
@@ -712,7 +716,7 @@ impl Link {
     pub async fn enqueue(&self, body: Vec<u8>) -> Result<oneshot::Receiver<Result<Vec<u8>>>> {
         let (tx, rx) = oneshot::channel();
         self.0
-            .send((body, tx))
+            .send((zeroize::Zeroizing::new(body), tx))
             .await
             .map_err(|_| anyhow::anyhow!("client closed"))?;
         Ok(rx)

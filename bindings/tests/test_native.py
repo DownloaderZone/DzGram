@@ -13,6 +13,171 @@ from dzgram import Client, FileId, FileUniqueId
 
 
 class NativeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_listener_lifecycle(self):
+        from dzgram.errors import ListenerTimeout, ListenerStopped
+        from dzgram.types import Identifier
+        from dzgram.enums import ListenerTypes
+        from dzgram.listeners import _deliver
+        from types import SimpleNamespace
+        async with await Client.open(1, "hash") as app:
+            await app.initialize()
+            with self.assertRaises(ListenerTimeout):
+                await app.wait_for_message(3, timeout=0.01)
+            fallback = app.register_next_step_handler(lambda *_: None, chat_id=3)
+            task = asyncio.create_task(app.listen(chat_id=[3, 4], user_id=1))
+            await asyncio.sleep(0)
+            data = Identifier(chat_id=3, from_user_id=1)
+            self.assertEqual(len(app.get_many_listeners_matching_with_data(data, ListenerTypes.MESSAGE)), 2)
+            self.assertIsNot(app.get_listener_matching_with_data(data, "message"), fallback)
+            msg = SimpleNamespace(id=1, chat_id=3, sender_id=1, outgoing=False)
+            self.assertTrue(await _deliver(app, "message", msg))
+            self.assertIs(await asyncio.wait_for(task, 2), msg)
+            self.assertIs(app.get_listener_matching_with_identifier_pattern(Identifier(chat_id=3), "message"), fallback)
+            app.remove_listener(fallback)
+            task = asyncio.create_task(app.wait_for_callback_query(3))
+            await asyncio.sleep(0)
+            await app.stop_listening("callback_query", chat_id=3)
+            with self.assertRaises(ListenerStopped):
+                await task
+            task = asyncio.create_task(app.wait_for_message(3))
+            await asyncio.sleep(0)
+            await app.terminate()
+            with self.assertRaises(ListenerStopped):
+                await task
+
+    async def test_wait_inside_handler(self):
+        from types import SimpleNamespace
+        from dzgram import handlers
+        async with await Client.open(1, "hash") as app:
+            updates = asyncio.Queue()
+            done = asyncio.get_running_loop().create_future()
+            async def send(chat, text):
+                await updates.put("response")
+                return text
+            async def event():
+                text = await updates.get()
+                message = SimpleNamespace(chat_id=3, id=1, sender_id=4, text=text, outgoing=False)
+                return (SimpleNamespace(_name="updateNewMessage"), [], []), message
+            app.__dict__.update(_next_event=event, send_message=send)
+            @app.on_message()
+            async def ask(client, message):
+                answer = await client.ask(3, "prompt", timeout=2)
+                done.set_result((answer.text, answer.sent_message))
+            await app.initialize()
+            await updates.put("start")
+            self.assertEqual(await asyncio.wait_for(done, 3), ("response", "prompt"))
+
+    async def test_dispatch_groups_and_filters(self):
+        from types import SimpleNamespace
+        from dzgram import filters, handlers
+        events = []
+        async with await Client.open(1, "test") as app:
+            @app.on_message(filters.command("start") & filters.private, group=-1)
+            async def first(client, m):
+                events.append(m.text)
+                raise dzgram.ContinuePropagation
+
+            @app.on_message(filters.text, group=-1)
+            def second(client, m):
+                events.append("second")
+
+            @app.on_message(group=-1)
+            def skipped(client, m):
+                events.append("skipped")
+
+            @app.on_raw_update()
+            async def raw_handler(client, update, users, chats):
+                events.append(update)
+
+            @Client.on_message(filters.incoming, group=1)
+            async def plugin(client, message):
+                events.append("plugin")
+
+            handle = app.add_handler(*plugin.handlers[0])
+            msg = SimpleNamespace(chat_id=1, text="/start a", outgoing=False)
+            await handlers._dispatch(app, "message", msg, ("raw", {}, {}))
+            self.assertEqual(events, ["/start a", "second", "raw", "plugin"])
+            app.remove_handler(*handle)
+            await handlers._dispatch(app, "message", msg)
+            self.assertEqual(events[-2:], ["/start a", "second"])
+
+    async def test_callback_shutdown_and_cancelled_caller(self):
+        from types import SimpleNamespace
+        app = await Client.open(1, "test")
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        finished = asyncio.Event()
+        queue = asyncio.Queue()
+        app.__dict__["_next_event"] = queue.get
+
+        @app.on_message()
+        async def shutdown(client, message):
+            await client.stop()
+            finished.set()
+
+        @app.on_disconnect()
+        async def disconnected(client):
+            await client.close()
+            entered.set()
+            await gate.wait()
+
+        await app.initialize()
+        await queue.put(((SimpleNamespace(_name="updateNewMessage"), [], []), object()))
+        await asyncio.wait_for(entered.wait(), 3)
+        caller = asyncio.create_task(app.close())
+        await asyncio.sleep(0)
+        caller.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(app.close(), finished.wait()), 3)
+        self.assertTrue(app.is_closed)
+
+    async def test_callback_listener_user_scope(self):
+        from types import SimpleNamespace
+        from dzgram.listeners import _deliver
+        from dzgram.types import CallbackQuery
+        from unittest.mock import AsyncMock
+        async with await Client.open(1, "test") as app:
+            app.__dict__["answer_callback_query"] = answer = AsyncMock()
+            await app.initialize()
+            wait = asyncio.create_task(app.listen(listener_type="callback_query", chat_id=-3,
+                                                  user_id=9, message_id=12, timeout=2))
+            await asyncio.sleep(0)
+            update = SimpleNamespace(query_id=8, user_id=7, msg_id=12,
+                                     peer=SimpleNamespace(chat_id=3), data=b"yes")
+            self.assertTrue(await _deliver(app, "callback_query", CallbackQuery(app, update, {})))
+            answer.assert_awaited_once_with("8", "This button is for another user.", True, None, 0)
+            self.assertFalse(wait.done())
+            update.user_id = 9
+            self.assertTrue(await _deliver(app, "callback_query", CallbackQuery(app, update, {})))
+            self.assertEqual((await wait).data, "yes")
+
+    async def test_dispatch_ownership_and_close(self):
+        app = await Client.open(1, "test")
+        events = []
+
+        @app.on_disconnect()
+        async def disconnected(client):
+            events.append(client.is_closed)
+
+        direct = app.next_message()
+        with self.assertRaises(RuntimeError):
+            await app.initialize()
+        direct.cancel()
+        await app.initialize()
+        with self.assertRaises(RuntimeError):
+            app.next_message()
+        with self.assertRaises(ConnectionError):
+            await app.initialize()
+        await asyncio.sleep(0)
+        await asyncio.wait_for(app.terminate(), 5)
+        await app.initialize()
+        self.assertIs(await app.stop(), app)
+        await app.close()
+        self.assertEqual(events, [True])
+        self.assertNotIn("_dispatcher", app.__dict__)
+
     async def test_raw_api(self):
         from dzgram import raw
         from dzgram.raw.functions.users import GetUsers
@@ -22,6 +187,9 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raw.functions.updates.GetState().write(), bytes.fromhex("2a88d4ed"))
         self.assertEqual(raw._decode('{"_":"inputUser","user_id":9,"access_hash":3}').user_id, 9)
         self.assertIsInstance(raw._decode('{"_":"user","id":1,"self":true}'), raw.types.User)
+        recovered = raw._decode('{"_":"updateNewMessage","message":{"_":"message","id":1}}')
+        self.assertIsNone(recovered.pts)
+        self.assertEqual(recovered.message.id, 1)
         with self.assertRaises(TypeError):
             GetUsers(id=[raw.types.InputPeerSelf()]).write()
         with self.assertRaises(ValueError):
@@ -174,13 +342,22 @@ asyncio.run(main())
                 with self.subTest(type=cls.name, method=method.name):
                     params = inspect.signature(getattr(native, method.name)).parameters
                     args = method.args
-                    self.assertEqual(list(params), [a.arg for a in args.args + args.kwonlyargs])
+                    names = [a.arg for a in args.args]
+                    if args.vararg:
+                        names.append(args.vararg.arg)
+                    names.extend(a.arg for a in args.kwonlyargs)
+                    if args.kwarg:
+                        names.append(args.kwarg.arg)
+                    self.assertEqual(list(params), names)
                     self.assertEqual(
                         [p.name for p in params.values() if p.kind == p.KEYWORD_ONLY],
                         [a.arg for a in args.kwonlyargs],
                     )
                     defaults = [None] * (len(args.args) - len(args.defaults)) + args.defaults
                     for p, value in zip(params.values(), defaults + args.kw_defaults):
+                        if value is not None and ast.unparse(value) == "enums.ListenerTypes.MESSAGE":
+                            self.assertIs(p.default, dzgram.enums.ListenerTypes.MESSAGE)
+                            continue
                         expected = inspect.Parameter.empty if value is None else ast.literal_eval(value)
                         # PyO3 displays Rust's String::new() as Ellipsis.
                         if p.name == "caption" and p.default is Ellipsis:
@@ -211,6 +388,21 @@ asyncio.run(main())
         self.assertEqual(unique.encode(), "AgADBAADgaS5SQ")
         with self.assertRaises(ValueError):
             FileId.decode("AA")
+
+    async def test_retry_shutdown_after_failed_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "retry.dzsession"
+            client = await Client.open(1, "hash", path)
+            await client.flush_session()
+            path.unlink()
+            path.mkdir()
+            with self.assertRaises(RuntimeError):
+                await client.close()
+            path.rmdir()
+            await client.close()
+            self.assertTrue(path.is_file())
+            async with await Client.open(1, "hash", path):
+                pass
 
     async def test_session_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:

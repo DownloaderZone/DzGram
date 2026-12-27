@@ -99,6 +99,21 @@ enum Login {
     Code(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>),
     Password,
 }
+struct LoginQuery(V);
+impl Drop for LoginQuery {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        fn wipe(value: &mut V) {
+            match value {
+                V::String(s) => s.zeroize(),
+                V::Object(fields) => fields.values_mut().for_each(wipe),
+                V::Array(items) => items.iter_mut().for_each(wipe),
+                _ => {}
+            }
+        }
+        wipe(&mut self.0);
+    }
+}
 pub type Update = V;
 pub(crate) struct Inbox {
     pub rx: mpsc::Receiver<Result<V>>,
@@ -211,6 +226,50 @@ impl Client {
     }
     pub fn raw(&self) -> &Self {
         self
+    }
+    pub fn is_closed(&self) -> bool {
+        *self.0.stop.borrow()
+    }
+    /// Resolve only peer records referenced by this update for raw handlers.
+    pub fn update_peers(&self, update: &V) -> (Vec<V>, Vec<V>) {
+        let mut ids = std::collections::HashSet::new();
+        let mut remaining = vec![update];
+        while let Some(v) = remaining.pop() {
+            if let Some(id) = PeerId::parse(v) {
+                ids.insert(id);
+            }
+            match v {
+                V::Array(items) => remaining.extend(items),
+                V::Object(fields) => {
+                    for field in ["user_id", "chat_id", "channel_id"] {
+                        if let Some(id) = v[field]
+                            .as_i64()
+                            .filter(|i| (1..=i64::MAX - CHANNEL).contains(i))
+                        {
+                            ids.insert(PeerId(match field {
+                                "chat_id" => -id,
+                                "channel_id" => -CHANNEL - id,
+                                _ => id,
+                            }));
+                        }
+                    }
+                    remaining.extend(fields.values());
+                }
+                _ => {}
+            }
+        }
+        let state = self.0.store.data.lock().unwrap();
+        let (mut users, mut chats) = (Vec::new(), Vec::new());
+        for id in ids {
+            if let Some(peer) = state.peers.get(&id.0) {
+                if id.0 > 0 {
+                    users.push(peer.clone())
+                } else {
+                    chats.push(peer.clone())
+                }
+            }
+        }
+        (users, chats)
     }
     /// Persist session keys, peers and update positions without releasing the lock.
     /// An in-memory client has no file to write.
@@ -618,8 +677,9 @@ impl Client {
         }
     }
     async fn login_rpc(&self, query: V) -> Result<V> {
+        let query = LoginQuery(query);
         for _ in 0..3 {
-            match self.invoke(&query).await {
+            match self.invoke(&query.0).await {
                 Err(e) if matches!(crate::wire::rpc(&e), Some((303, _))) => {
                     let (_, msg) = crate::wire::rpc(&e).unwrap();
                     let dc = msg
@@ -683,7 +743,7 @@ impl Client {
         ensure!(!self.is_authorized().await?, "already signed in");
         let r = self.export_qr().await?;
         ensure!(kind(&r) == "auth.loginToken", "unexpected QR challenge");
-        let token = bytes(&r["token"])?;
+        let token = zeroize::Zeroizing::new(bytes(&r["token"])?);
         ensure!(!token.is_empty() && token.len() <= 1024, "invalid QR token");
         let expires = num(&r["expires"])?;
         let end = std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires.try_into()?);
@@ -692,7 +752,10 @@ impl Client {
             .context("expired QR token; check system clock")?;
         *state = Login::Qr(tokio::time::Instant::now() + ttl);
         Ok((
-            format!("tg://login?token={}", URL_SAFE_NO_PAD.encode(token)),
+            format!(
+                "tg://login?token={}",
+                URL_SAFE_NO_PAD.encode(token.as_slice())
+            ),
             expires,
         ))
     }
@@ -727,9 +790,8 @@ impl Client {
             );
             self.0.store.data.lock().unwrap().home = dc;
             self.0.store.save(false)?;
-            result = self
-                .invoke(&json!({"_":"auth.importLoginToken","token":r["token"]}))
-                .await;
+            let request = LoginQuery(json!({"_":"auth.importLoginToken","token":r["token"]}));
+            result = self.invoke(&request.0).await;
         }
         match result {
             Ok(r) if kind(&r) == "auth.loginTokenSuccess" => {
@@ -816,7 +878,10 @@ impl Client {
             srp::answer(&params, &password)
         })
         .await??;
-        self.authorized(&self.invoke(&json!({"_":"auth.checkPassword","password":{"_":"inputCheckPasswordSRP","srp_id":id,"A":binary(&answer.g_a),"M1":binary(&answer.m1)}})).await?)?;
+        let request = LoginQuery(
+            json!({"_":"auth.checkPassword","password":{"_":"inputCheckPasswordSRP","srp_id":id,"A":binary(&answer.g_a),"M1":binary(&answer.m1)}}),
+        );
+        self.authorized(&self.invoke(&request.0).await?)?;
         *state = Login::Idle;
         Ok(())
     }

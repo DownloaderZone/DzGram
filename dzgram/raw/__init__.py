@@ -100,8 +100,11 @@ def _decode(data):
 
     def construct(values):
         cls = _classes[values["_"]]
-        return cls(**{_attr(name): restore(values[name], ty)
-                      for name, ty, _ in cls._fields if name in values})
+        # Catch-up updates synthesized by Rust can omit wire-only fields.
+        item = cls.__new__(cls)
+        for name, ty, _ in cls._fields:
+            setattr(item, _attr(name), restore(values[name], ty) if name in values else None)
+        return item
     return json.loads(data, object_hook=construct)
 
 

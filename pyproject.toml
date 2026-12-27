@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "dzgram"
-version = "3.0.0a15"
+version = "3.0.0a16"
 description = "Async Telegram MTProto client powered by Rust"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -32,7 +32,11 @@ include = [
     { path = "bindings/tests/test_native.py", format = "sdist" },
     { path = "CONTRIBUTING.md", format = "sdist" },
 ]
-exclude = ["**/__pycache__/**", "**/*.pyc", ".pytest_cache/**", "**/.pytest_cache/**"]
+exclude = [
+    "**/__pycache__/**", "**/*.pyc", ".pytest_cache/**", "**/.pytest_cache/**",
+    "**/*.dzsession*", "**/*.session*", "**/.env*", "**/*.pem", "**/*.key",
+    "**/SECURITY_REVIEW.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["bindings/tests"]

@@ -6,12 +6,78 @@ import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from .enums import ListenerTypes
 from typing import TYPE_CHECKING
 
 from ._native import Dialog as Chat, Message, User
 
 if TYPE_CHECKING:
     from . import Client
+
+
+@dataclass(slots=True)
+class Identifier:
+    inline_message_id: str | list[str] | None = None
+    chat_id: int | str | list | None = None
+    message_id: int | list[int] | None = None
+    from_user_id: int | str | list | None = None
+
+    def matches(self, update):
+        def values(item):
+            return set(item) if isinstance(item, (tuple, list, set)) else {item}
+        for name in self.__slots__:
+            pattern = getattr(self, name)
+            if pattern is not None and not values(pattern).intersection(values(getattr(update, name))):
+                return False
+        return True
+
+    def count_populated(self):
+        return sum(getattr(self, name) is not None for name in self.__slots__)
+
+
+@dataclass(slots=True, eq=False, repr=False)
+class Listener:
+    identifier: Identifier
+    listener_type: ListenerTypes
+    filters: object = None
+    future: object = None
+    callback: object = None
+    unallowed_click_alert: bool = True
+
+
+class CallbackQuery:
+    def __init__(self, client, update, users):
+        import base64
+        self._client = client
+        self.raw = update
+        self.id = str(update.query_id)
+        self.user_id = update.user_id
+        self.from_user = users.get(self.user_id, SimpleNamespace(id=self.user_id))
+        self.message = getattr(update, "message", None)
+        self.chat_instance = getattr(update, "chat_instance", None)
+        self.game_short_name = getattr(update, "game_short_name", None)
+        self.data = getattr(update, "data", None)
+        if isinstance(self.data, bytes):
+            try:
+                self.data = self.data.decode()
+            except UnicodeDecodeError:
+                pass
+        peer = getattr(update, "peer", None) or getattr(self.message, "peer_id", None)
+        self.chat_id = None
+        if hasattr(peer, "channel_id"):
+            self.chat_id = -1000000000000 - peer.channel_id
+        elif hasattr(peer, "chat_id"):
+            self.chat_id = -peer.chat_id
+        elif hasattr(peer, "user_id"):
+            self.chat_id = peer.user_id
+        msg = getattr(update, "msg_id", getattr(self.message, "id", None))
+        self.message_id = msg if isinstance(msg, int) else None
+        self.inline_message_id = None
+        if msg is not None and not isinstance(msg, int):
+            self.inline_message_id = base64.urlsafe_b64encode(msg.write()[4:]).rstrip(b"=").decode()
+
+    async def answer(self, text=None, show_alert=None, url=None, cache_time=0):
+        return await self._client.answer_callback_query(self.id, text, show_alert, url, cache_time)
 
 
 @dataclass(slots=True)
