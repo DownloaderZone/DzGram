@@ -22,7 +22,9 @@ def check(archive):
         ):
             raise SystemExit(f"{archive.name}: unexpected private or generated file")
     for module in ("__init__.py", "handlers.py", "filters.py", "listeners.py", "bots.py",
-                   "types.py", "errors.py", "enums.py", "_native.pyi", "raw/__init__.py"):
+                   "types.py", "errors.py", "enums.py", "_native.pyi", "raw/__init__.py",
+                   "_accounts.py", "_bridge.py", "_business.py", "_chats.py", "_groups.py",
+                   "_interactive.py", "_media.py", "_queries.py", "_stories.py", "_compat.py", "utils.py"):
         if not any(("/" + name).endswith("/dzgram/" + module) for name in names):
             raise SystemExit(f"{archive.name}: missing dzgram/{module}")
     print(f"{archive.name}: checked {len(names)} entries")

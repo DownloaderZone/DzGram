@@ -24,6 +24,37 @@ GUIDES = {
 }
 
 
+def adapters(source):
+    """Keep installed Python mixins and the public stub in sync."""
+    imports = ast.parse((ROOT / "dzgram/__init__.py").read_text(encoding="utf-8"))
+    mixins = next(n.value.args for n in imports.body if isinstance(n, ast.Expr)
+                  and isinstance(n.value, ast.Call) and getattr(n.value.func, "id", "") == "_install")
+    lines = []
+    replaced = set()
+    for mixin in mixins:
+        module = next(n.module for n in imports.body if isinstance(n, ast.ImportFrom)
+                      and any(a.name == mixin.id for a in n.names))
+        tree = ast.parse((ROOT / "dzgram" / (module + ".py")).read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == mixin.id)
+        for fn in cls.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.name.startswith("_"):
+                continue
+            if mixin.id == "Compat":
+                replaced.add(fn.name)
+            if fn.name == "stop_transmission":
+                lines.append("    def stop_transmission(self) -> None: ...")
+                continue
+            iterator = isinstance(fn, ast.FunctionDef) or any(isinstance(n, ast.Yield) for n in ast.walk(fn))
+            result = ast.unparse(fn.returns) if fn.returns else "object"
+            outer = "AsyncIterator" if iterator else "Awaitable"
+            lines.append(f"    def {fn.name}({ast.unparse(fn.args)}) -> {outer}[{result}]: ...")
+    tail = source.split("    # End adapters\n")[1]
+    tail = "".join(line for line in tail.splitlines(keepends=True)
+                   if line.strip().split("(")[0].removeprefix("def ") not in replaced)
+    return source.split("    # Generated adapters\n")[0] + "    # Generated adapters\n" + "\n".join(lines) + \
+        "\n    # End adapters\n" + tail
+
+
 def render():
     package = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.M)[1]
     rust = re.sub(r"a(\d+)$", r"-alpha.\1", package)
@@ -56,8 +87,16 @@ def render():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    check = parser.parse_args().check
+    stub = ROOT / "dzgram/_native.pyi"
+    original = stub.read_text(encoding="utf-8")
+    generated = adapters(original)
+    if original != generated:
+        if check:
+            raise SystemExit("Stale Python stub. Run python tools/generate_docs.py")
+        stub.write_text(generated, encoding="utf-8")
     content = render()
-    if parser.parse_args().check:
+    if check:
         if not OUTPUT.exists() or OUTPUT.read_text(encoding="utf-8") != content:
             raise SystemExit("Stale Python reference. Run python tools/generate_docs.py")
     else:

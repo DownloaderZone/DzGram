@@ -254,6 +254,15 @@ struct Message(dzgram::Message);
 #[pymethods]
 impl Message {
     #[getter]
+    fn _media(&self) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .media()
+            .cloned()
+            .map(raw_result)
+            .transpose()
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    #[getter]
     fn id(&self) -> i32 {
         self.0.id()
     }
@@ -325,6 +334,58 @@ struct Client(Arc<dzgram::Client>);
 
 #[pymethods]
 impl Client {
+    fn _stream_part<'a>(
+        &self,
+        py: Python<'a>,
+        dc: i32,
+        location: &str,
+        index: u32,
+    ) -> Awaitable<'a> {
+        let client = self.0.clone();
+        let location = tl_input(location)?;
+        run(py, async move {
+            let bytes = client.stream_part(dc, location, index).await?;
+            Ok(Python::attach(|py| {
+                pyo3::types::PyBytes::new(py, &bytes).unbind()
+            }))
+        })
+    }
+    fn _upload<'a>(&self, py: Python<'a>, path: PathBuf) -> Awaitable<'a> {
+        let client = self.0.clone();
+        run(
+            py,
+            async move { raw_result(client.save_file(&path).await?) },
+        )
+    }
+    fn _message(&self, data: &str) -> PyResult<Option<Message>> {
+        Ok(dzgram::Message::from_value(&self.0, tl_input(data)?).map(Message))
+    }
+    fn _dialogs(&self, data: &str) -> PyResult<Vec<Dialog>> {
+        Ok(dzgram::Client::peers(&tl_input(data)?)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .iter()
+            .map(Dialog::from)
+            .collect())
+    }
+    fn _users(&self, data: &str) -> PyResult<Vec<User>> {
+        Ok(dzgram::Client::peers(&tl_input(data)?)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_iter()
+            .map(User::from)
+            .collect())
+    }
+    fn _formatted(&self, text: &str, mode: &str) -> PyResult<Py<PyAny>> {
+        if text.len() > 1 << 20 {
+            return Err(PyValueError::new_err("text exceeds TL limits"));
+        }
+        let input = dzgram::InputMessage::new();
+        let value = match mode {
+            "html" => input.html(text),
+            "markdown" => input.markdown(text),
+            _ => return Err(PyValueError::new_err("unsupported parse mode")),
+        };
+        raw_result(value.into_formatted_text()).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
     #[classattr]
     fn get_bot_commands(py: Python<'_>) -> PyResult<Py<PyAny>> {
         bot_method(py, "get_bot_commands")
@@ -590,7 +651,7 @@ impl Client {
         let c = self.0.clone();
         run(py, async move { c.is_authorized().await })
     }
-    fn start_bot<'a>(&self, py: Python<'a>, token: String) -> Awaitable<'a> {
+    fn _start_bot<'a>(&self, py: Python<'a>, token: String) -> Awaitable<'a> {
         let token = zeroize::Zeroizing::new(token);
         let c = self.0.clone();
         run(
@@ -606,18 +667,87 @@ impl Client {
         let c = self.0.clone();
         run(py, async move { c.wait_qr_login().await })
     }
-    fn send_code<'a>(&self, py: Python<'a>, phone: String) -> Awaitable<'a> {
+    #[pyo3(signature=(phone, previous=None))]
+    fn _login_code<'a>(
+        &self,
+        py: Python<'a>,
+        phone: String,
+        previous: Option<String>,
+    ) -> Awaitable<'a> {
         let c = self.0.clone();
-        run(py, async move { c.send_code(&phone).await })
+        let phone = zeroize::Zeroizing::new(phone);
+        let previous = previous.map(zeroize::Zeroizing::new);
+        run(py, async move {
+            raw_result(
+                c.login_code(&phone, previous.as_ref().map(|s| s.as_str()))
+                    .await?,
+            )
+        })
+    }
+    fn _finish_registration<'a>(&self, py: Python<'a>, data: &str) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let request = tl_input(data)?;
+        run(py, async move {
+            Ok(User::from(c.finish_registration(request).await?))
+        })
+    }
+    fn _log_out<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.log_out().await })
+    }
+    fn export_session_string<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
+        let c = self.0.clone();
+        run(py, async move { c.export_session_string().await })
+    }
+    fn _proof<'a>(&self, py: Python<'a>, password: String) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let p = zeroize::Zeroizing::new(password);
+        run(py, async move { raw_result(c.password_proof(&p).await?) })
+    }
+    #[pyo3(signature=(current,new,hint,email))]
+    fn _password_settings<'a>(
+        &self,
+        py: Python<'a>,
+        current: Option<String>,
+        new: Option<String>,
+        hint: String,
+        email: Option<String>,
+    ) -> Awaitable<'a> {
+        let c = self.0.clone();
+        let current = current.map(zeroize::Zeroizing::new);
+        let new = new.map(zeroize::Zeroizing::new);
+        run(py, async move {
+            c.update_cloud_password(
+                current.as_ref().map(|s| s.as_str()),
+                new.as_ref().map(|s| s.as_str()),
+                &hint,
+                email.as_deref(),
+            )
+            .await
+        })
     }
     fn send_code_info<'a>(&self, py: Python<'a>, phone: String) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move { c.send_code_info(&phone).await })
     }
-    fn sign_in<'a>(&self, py: Python<'a>, code: String) -> Awaitable<'a> {
+    #[pyo3(signature=(code,challenge=None))]
+    fn _sign_in<'a>(
+        &self,
+        py: Python<'a>,
+        code: String,
+        challenge: Option<(String, String)>,
+    ) -> Awaitable<'a> {
         let code = zeroize::Zeroizing::new(code);
         let c = self.0.clone();
-        run(py, async move { c.sign_in(&code).await })
+        let challenge =
+            challenge.map(|(p, h)| (zeroize::Zeroizing::new(p), zeroize::Zeroizing::new(h)));
+        run(py, async move {
+            c.sign_in_code(
+                &code,
+                challenge.as_ref().map(|(p, h)| (p.as_str(), h.as_str())),
+            )
+            .await
+        })
     }
     fn check_password<'a>(&self, py: Python<'a>, password: String) -> Awaitable<'a> {
         let c = self.0.clone();
@@ -1183,7 +1313,7 @@ impl Client {
         run(py, async move { c.set_username(&username).await })
     }
     fn sign_in_bot<'a>(&self, py: Python<'a>, bot_token: String) -> Awaitable<'a> {
-        self.start_bot(py, bot_token)
+        self._start_bot(py, bot_token)
     }
     fn get_me<'a>(&self, py: Python<'a>) -> Awaitable<'a> {
         let c = self.0.clone();
@@ -1599,17 +1729,20 @@ impl Client {
             .getattr("_topics")?
             .call1((slf, chat_id.key(), limit))
     }
+    #[pyo3(signature=(chat,offset,limit,query=String::new()))]
     fn _topic_page<'a>(
         &self,
         py: Python<'a>,
         chat: Chat,
         offset: (i32, i32, i32),
         limit: usize,
+        query: String,
     ) -> Awaitable<'a> {
         let c = self.0.clone();
         run(py, async move {
             record(
-                c.forum_page(&chat.key(), None, "", offset, limit).await?,
+                c.forum_page(&chat.key(), None, &query, offset, limit)
+                    .await?,
                 None,
             )
         })

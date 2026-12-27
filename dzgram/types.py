@@ -22,6 +22,346 @@ if TYPE_CHECKING:
 
 
 @dataclass(slots=True)
+class FormattedText:
+    text: str
+    entities: list | None = None
+
+    async def write(self, client):
+        from ._bridge import formatted
+        return await formatted(client, self.text, entities=self.entities)
+
+
+class InputMedia:
+    def __init__(self, media, caption="", **options):
+        if {"media", "kind", "caption"} & options.keys():
+            raise ValueError("unexpected media options")
+        self.media = media
+        self.caption = caption
+        self.__dict__.update(options)
+
+
+class InputMediaPhoto(InputMedia):
+    kind = "photo"
+
+
+class InputMediaVideo(InputMedia):
+    kind = "video"
+
+
+class InputMediaAudio(InputMedia):
+    kind = "audio"
+
+
+class InputMediaDocument(InputMedia):
+    kind = "document"
+
+
+class InputMediaAnimation(InputMedia):
+    kind = "animation"
+
+
+class InputMediaSticker(InputMedia):
+    kind = "sticker"
+
+
+class InputPaidMediaPhoto(InputMediaPhoto):
+    pass
+
+
+class InputPaidMediaVideo(InputMediaVideo):
+    pass
+
+
+class InputStoryContentPhoto(InputMediaPhoto):
+    def __init__(self, photo, **kwargs):
+        super().__init__(photo, **kwargs)
+
+
+class InputStoryContentVideo(InputMediaVideo):
+    def __init__(self, video, **kwargs):
+        super().__init__(video, **kwargs)
+
+
+@dataclass(slots=True)
+class ReactionTypeEmoji:
+    emoji: str
+
+    def write(self):
+        from .raw.types import ReactionEmoji
+        return ReactionEmoji(emoticon=self.emoji)
+
+
+@dataclass(slots=True)
+class ReactionTypeCustomEmoji:
+    custom_emoji_id: str
+
+    def write(self):
+        from .raw.types import ReactionCustomEmoji
+        return ReactionCustomEmoji(document_id=int(self.custom_emoji_id))
+
+
+@dataclass(slots=True)
+class InputPollOption:
+    text: FormattedText | str
+
+    async def write(self, client):
+        from ._bridge import formatted, T
+        return T.PollAnswer(text=await formatted(client, self.text), option=secrets.token_bytes(4))
+
+
+@dataclass(slots=True)
+class CanPostStoryResultOk:
+    story_count: int
+
+
+@dataclass(slots=True)
+class StoryPrivacySettingsEveryone:
+    except_user_ids: list | None = None
+
+    async def write(self, client):
+        from ._bridge import user, T
+        rules = []
+        if self.except_user_ids:
+            rules.append(T.InputPrivacyValueDisallowUsers(users=[await user(client, u) for u in self.except_user_ids]))
+        return [*rules, T.InputPrivacyValueAllowAll()]
+
+
+@dataclass(slots=True)
+class StoryPrivacySettingsSelectedUsers:
+    user_ids: list
+
+    async def write(self, client):
+        from ._bridge import user, T
+        return [T.InputPrivacyValueAllowUsers(users=[await user(client, u) for u in self.user_ids]),
+                T.InputPrivacyValueDisallowAll()]
+
+
+@dataclass(slots=True)
+class LinkPreviewOptions:
+    is_disabled: bool | None = None
+    show_above_text: bool | None = None
+
+
+@dataclass(slots=True)
+class InputChecklistTask:
+    id: int
+    text: str
+    parse_mode: str | None = None
+    text_entities: list | None = None
+
+    async def write(self, client):
+        from ._bridge import formatted, T
+        return T.TodoItem(id=self.id, title=await formatted(client, self.text, self.parse_mode, self.text_entities))
+
+
+@dataclass(slots=True)
+class InputChecklist:
+    title: str
+    tasks: list
+    parse_mode: str | None = None
+    title_entities: list | None = None
+    others_can_add_tasks: bool = False
+    others_can_mark_tasks_as_done: bool = False
+
+    async def write(self, client):
+        from ._bridge import formatted, write, T
+        return T.TodoList(title=await formatted(client, self.title, self.parse_mode, self.title_entities),
+            list=[await write(client, task) for task in self.tasks], others_can_append=self.others_can_add_tasks,
+            others_can_complete=self.others_can_mark_tasks_as_done)
+
+
+@dataclass(slots=True)
+class ReplyParameters:
+    message_id: int
+    chat_id: int | str | None = None
+    quote: str | None = None
+    quote_entities: list | None = None
+    quote_position: int | None = None
+
+
+@dataclass(slots=True)
+class Birthdate:
+    day: int
+    month: int
+    year: int | None = None
+
+    def write(self):
+        from .raw.types import Birthday
+        datetime(self.year or 2000, self.month, self.day)
+        return Birthday(day=self.day, month=self.month, year=self.year)
+
+
+@dataclass(slots=True)
+class EmojiStatus:
+    custom_emoji_id: str
+    until_date: datetime | None = None
+
+    def write(self):
+        from ._bridge import timestamp, T
+        return T.EmojiStatus(document_id=int(self.custom_emoji_id), until=timestamp(self.until_date))
+
+
+@dataclass(slots=True, repr=False)
+class ChatInviteLink:
+    invite_link: str
+    date: datetime
+    creator: User | None
+    name: str | None
+    is_primary: bool
+    is_revoked: bool
+    creates_join_request: bool
+    start_date: datetime | None
+    expire_date: datetime | None
+    member_limit: int | None
+    member_count: int | None
+    pending_join_request_count: int | None
+
+
+@dataclass(slots=True)
+class ChatJoiner:
+    user: User
+    date: datetime
+    pending: bool
+    bio: str | None
+    approved_by: User | None
+
+
+@dataclass(slots=True)
+class ChatAdminWithInviteLinks:
+    admin: User
+    chat_invite_links_count: int
+    revoked_chat_invite_links_count: int
+
+
+@dataclass(slots=True)
+class CommunityPeerLinkRequests:
+    total_count: int
+    requests: list
+    next_offset: str | None
+
+
+@dataclass(slots=True, repr=False)
+class RtmpUrl:
+    url: str
+    stream_key: str
+
+
+@dataclass(slots=True)
+class StarAmount:
+    star_count: int
+    nanostar_count: int
+
+
+@dataclass(slots=True, repr=False)
+class StarGiftDepositPayload:
+    nft_address: str
+    payload: bytes
+    amount: int
+
+
+@dataclass(slots=True)
+class LabeledPrice:
+    label: str
+    amount: int
+
+    def write(self):
+        from .raw import types
+        return types.LabeledPrice(label=self.label, amount=self.amount)
+
+
+@dataclass(slots=True, repr=False)
+class PaymentForm:
+    id: int
+    raw: object
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+@dataclass(slots=True)
+class ChatPrivileges:
+    is_anonymous: bool = False
+    can_manage_chat: bool = True
+    can_delete_messages: bool = False
+    can_manage_video_chats: bool = False
+    can_restrict_members: bool = False
+    can_promote_members: bool = False
+    can_change_info: bool = False
+    can_invite_users: bool = False
+    can_post_messages: bool = False
+    can_edit_messages: bool = False
+    can_pin_messages: bool = False
+    can_post_stories: bool = False
+    can_edit_stories: bool = False
+    can_delete_stories: bool = False
+    can_manage_topics: bool = False
+    can_manage_direct_messages: bool = False
+    can_manage_tags: bool = False
+
+    _fields = ("anonymous", "other", "delete_messages", "manage_call", "ban_users", "add_admins",
+               "change_info", "invite_users", "post_messages", "edit_messages", "pin_messages",
+               "post_stories", "edit_stories", "delete_stories", "manage_topics",
+               "manage_direct_messages", "manage_ranks")
+
+    def write(self):
+        from .raw.types import ChatAdminRights
+        return ChatAdminRights(**{k: getattr(self, attr) for k, attr in zip(self._fields, self.__slots__)})
+
+    @classmethod
+    def read(cls, value):
+        return cls(*(bool(getattr(value, k)) for k in cls._fields)) if value else None
+
+
+@dataclass(slots=True)
+class ChatPermissions:
+    can_send_messages: bool = False
+    can_send_audios: bool = False
+    can_send_documents: bool = False
+    can_send_photos: bool = False
+    can_send_videos: bool = False
+    can_send_video_notes: bool = False
+    can_send_voice_notes: bool = False
+    can_send_polls: bool = False
+    can_send_other_messages: bool = False
+    can_add_web_page_previews: bool = False
+    can_change_info: bool = False
+    can_invite_users: bool = False
+    can_pin_messages: bool = False
+    can_manage_topics: bool | None = None
+    can_send_media_messages: bool = False
+    can_edit_tag: bool = False
+    can_react_to_messages: bool | None = None
+
+    def write(self, use_independent_chat_permissions=False, until_date=None):
+        from ._bridge import T, timestamp
+        other = self.can_send_other_messages
+        implicit = not use_independent_chat_permissions and (other or self.can_add_web_page_previews)
+        text = self.can_send_messages or implicit or (self.can_send_polls and not use_independent_chat_permissions)
+        media = self.can_send_media_messages or implicit
+        return T.ChatBannedRights(until_date=timestamp(until_date) or 0, send_plain=not text,
+            send_audios=not (media or self.can_send_audios), send_docs=not (media or self.can_send_documents),
+            send_photos=not (media or self.can_send_photos), send_videos=not (media or self.can_send_videos),
+            send_roundvideos=not (media or self.can_send_video_notes), send_voices=not (media or self.can_send_voice_notes),
+            send_stickers=not other, send_gifs=not other, send_games=not other, send_inline=not other,
+            send_polls=not self.can_send_polls, embed_links=not self.can_add_web_page_previews,
+            change_info=not self.can_change_info, invite_users=not self.can_invite_users,
+            pin_messages=not self.can_pin_messages, edit_rank=not self.can_edit_tag,
+            manage_topics=not (self.can_pin_messages if self.can_manage_topics is None else self.can_manage_topics),
+            send_reactions=not (text if self.can_react_to_messages is None else self.can_react_to_messages))
+
+
+@dataclass(slots=True)
+class ShippingOption:
+    id: str
+    title: str
+    prices: list[LabeledPrice]
+
+    def write(self):
+        from .raw import types
+        return types.ShippingOption(id=self.id, title=self.title, prices=[p.write() for p in self.prices])
+
+
+@dataclass(slots=True)
 class Identifier:
     inline_message_id: str | list[str] | None = None
     chat_id: int | str | list | None = None
@@ -172,14 +512,13 @@ class MessageEffect(SimpleNamespace):
     pass
 
 
-async def _topics(client, chat, limit):
+async def _topics(client, chat, limit, query="", offset=(0, 0, 0)):
     if limit < 0:
         raise ValueError("limit must be nonnegative")
-    offset = (0, 0, 0)
     seen = set()
     while not limit or len(seen) < limit:
         size = min(100, limit - len(seen)) if limit else 100
-        page = await client._topic_page(chat, offset, size)
+        page = await client._topic_page(chat, offset, size, *([query] if query else []))
         if not page:
             return
         before = len(seen)

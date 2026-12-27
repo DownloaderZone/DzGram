@@ -181,6 +181,31 @@ pub mod srp {
             U2048::from_be_slice(&random_array::<256>()),
         )
     }
+    fn password_hash(s1: &[u8], s2: &[u8], password: &[u8]) -> Zeroizing<U256> {
+        let first = Zeroizing::new(sha256(&[s1, password, s1]));
+        let second = Zeroizing::new(sha256(&[s2, &*first, s2]));
+        let mut derived = Zeroizing::new([0; 64]);
+        pbkdf2::pbkdf2_hmac::<Sha512>(&*second, s1, 100_000, &mut *derived);
+        Zeroizing::new(U256::from_be_slice(&sha256(&[s2, &*derived, s2])))
+    }
+    pub fn verifier(
+        g: i32,
+        p: &[u8],
+        s1: &[u8],
+        s2: &[u8],
+        password: &[u8],
+    ) -> Result<Zeroizing<[u8; 256]>> {
+        let generator = group(g, p)?;
+        let modulus = MontyParams::new(PRIME.to_odd().unwrap());
+        let hash = password_hash(s1, s2, password);
+        Ok(Zeroizing::new(
+            MontyForm::new(&generator, &modulus)
+                .pow(&*hash)
+                .retrieve()
+                .to_be_bytes()
+                .into(),
+        ))
+    }
     /// Telegram's SRP-6a variant: https://core.telegram.org/api/srp
     pub(super) fn prove(params: &Params<'_>, password: &[u8], a: U2048) -> Result<Answer> {
         let a = Zeroizing::new(a);
@@ -195,11 +220,7 @@ pub mod srp {
         let u = U256::from_be_slice(&sha256(&[&g_a, &b]));
         ensure!(u != U256::ZERO, "invalid SRP challenge");
         let (s1, s2) = (params.salt1, params.salt2);
-        let first = Zeroizing::new(sha256(&[s1, password, s1]));
-        let second = Zeroizing::new(sha256(&[s2, &*first, s2]));
-        let mut derived = Zeroizing::new([0; 64]);
-        pbkdf2::pbkdf2_hmac::<Sha512>(&*second, s1, 100_000, &mut *derived);
-        let x = Zeroizing::new(U256::from_be_slice(&sha256(&[s2, &*derived, s2])));
+        let x = password_hash(s1, s2, password);
         let padded_g = generator.to_be_bytes();
         let k: U2048 = U256::from_be_slice(&sha256(&[params.p, &padded_g])).resize();
         let base = MontyForm::new(&server, &modulus) - MontyForm::new(&k, &modulus) * g.pow(&*x);

@@ -21,6 +21,9 @@ impl From<String> for InputMessage {
     }
 }
 impl InputMessage {
+    pub fn into_formatted_text(self) -> V {
+        json!({"_":"textWithEntities","text":self.text,"entities":self.entities})
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -135,7 +138,7 @@ impl Message {
     fn parse(client: &Client, value: &V) -> Option<Self> {
         Self::from_value(client, value.clone())
     }
-    fn from_value(client: &Client, value: V) -> Option<Self> {
+    pub fn from_value(client: &Client, value: V) -> Option<Self> {
         if !matches!(kind(&value), "message" | "messageService") {
             return None;
         }

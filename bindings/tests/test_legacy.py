@@ -1,0 +1,148 @@
+"""Offline adapter tests. No Telegram authorization or transport is used."""
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from dzgram import Client, Message, types
+from dzgram._bridge import F, T
+
+
+class AdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.client = await Client.open(1, "fixture")
+        self.addAsyncCleanup(self.client.close)
+        self.requests = []
+        self.result = T.Updates(updates=[], users=[], chats=[], date=1, seq=1)
+
+        async def invoke(query):
+            self.assertTrue(query.write())
+            self.requests.append(query)
+            return self.result
+
+        async def resolve(key):
+            if key == -1:
+                return T.InputPeerChannel(channel_id=1, access_hash=2)
+            return T.InputPeerUser(user_id=key, access_hash=3)
+
+        self.client.__dict__.update(invoke=invoke, resolve_peer=resolve)
+
+    async def test_messages(self):
+        c = self.client
+        self.result = T.UpdateShortSentMessage(id=10, date=42, pts=1, pts_count=1, out=True)
+        row = await c.send_message(1, "<b>Hi</b>", parse_mode="html",
+            reply_parameters=types.ReplyParameters(2), disable_notification=True)
+        self.assertIsInstance(row, Message)
+        self.assertEqual((row.id, row.chat_id, row.text), (10, 1, "Hi"))
+        self.assertEqual(self.requests[-1].reply_to.reply_to_msg_id, 2)
+        self.assertTrue(self.requests[-1].silent)
+        self.assertIsInstance(self.requests[-1].entities[0], T.MessageEntityBold)
+        await c.send_contact(1, "+123", "Test", business_connection_id="test")
+        self.assertIsInstance(self.requests[-1], F.InvokeWithBusinessConnection)
+        self.assertEqual(self.requests[-1].query.media.first_name, "Test")
+        await c.send_location(1, 0, 0)
+        await c.send_venue(1, 0, 0, "Title", "Address")
+        await c.send_dice(1)
+        await c.send_rich_message(1, "<b>Hi</b>")
+        await c.edit_message_caption(1, 10, "new")
+        await c.send_message_draft(1, 12, "draft")
+        await c.send_ephemeral_message(1, 2, "test")
+        self.assertIsInstance(self.requests[-1].receiver_id, T.InputUser)
+        await c.send_widget(1, "Hello")
+        await c.get_bot_widget_query_answer(1, 10, "answer")
+        await c.send_checklist(1, types.InputChecklist("Test", [types.InputChecklistTask(1, "Do")]))
+        await c.send_poll(1, "Question", ["A", "B"], type="quiz", correct_option_ids=[1], explanation="B")
+        self.assertTrue(self.requests[-1].media.poll.quiz)
+        self.assertEqual(self.requests[-1].media.correct_answers, [1])
+
+    async def test_permissions_and_invites(self):
+        c = self.client
+        p = types.ChatPrivileges(can_pin_messages=True)
+        self.assertEqual(types.ChatPrivileges.read(p.write()), p)
+        await c.promote_chat_member(-1, 2, p)
+        self.assertIsInstance(self.requests[-1].channel, T.InputChannel)
+        self.assertIsInstance(self.requests[-1].user_id, T.InputUser)
+        await c.restrict_chat_member(-1, 2, types.ChatPermissions(can_send_polls=True))
+        self.assertFalse(self.requests[-1].banned_rights.send_plain)
+        await c.set_chat_permissions(-1, types.ChatPermissions(can_send_polls=True), True)
+        self.assertTrue(self.requests[-1].banned_rights.send_plain)
+        await c.toggle_community_participant_banned(-1, 2)
+        await c.set_feed_channel_hidden(-1, True)
+        self.result = T.ChatInviteExported(link="test", admin_id=2, date=5, title="Invite")
+        invite = await c.create_chat_invite_link(-1, name="Invite", member_limit=2)
+        self.assertEqual(invite.invite_link, "test")
+        self.result = T.messages.ChatInviteImporters(count=1, users=[T.User(id=2)],
+            importers=[T.ChatInviteImporter(user_id=2, date=3, requested=True)])
+        rows = [v async for v in c.get_chat_join_requests(-1)]
+        self.assertEqual([v.user.id for v in rows], [2])
+        self.assertEqual(self.requests[-1].offset_user.user_id, 2)
+        with self.assertRaises(ValueError):
+            await c.create_chat_invite_link(-1, member_limit=2, creates_join_request=True)
+
+    async def test_sensitive_requests(self):
+        c = self.client
+        with self.assertRaises(ValueError):
+            await c.add_paid_message_reaction(1, 2)
+        with self.assertRaises(ValueError):
+            await c.answer_pre_checkout_query(1, False)
+        with self.assertRaises(ValueError):
+            await c.send_payment_form(invoice_link="https://invalid.example/$test")
+        self.assertFalse(self.requests)
+        await c.answer_pre_checkout_query(1, False, "Unavailable")
+        prices = [types.LabeledPrice("Price", 5)]
+        await c.answer_shipping_query(1, True, [types.ShippingOption("a", "delivery", prices)])
+        self.result = SimpleNamespace(url="test")
+        self.assertEqual(await c.create_invoice_link("Item", "Details", "data", "XTR", prices), "test")
+        self.assertEqual(self.requests[-1].invoice_media.payload, b"data")
+        await c.delete_account(reason="fixture")
+        self.assertIsInstance(self.requests[-1], F.account.DeleteAccount)
+        await c.set_bot_settings(inline_mode=True, no_chats=False)
+        self.assertIs(self.requests[-1].nochats, False)
+
+    async def test_paging_and_stories(self):
+        c = self.client
+        item = T.Message(id=1, peer_id=T.PeerUser(user_id=2), date=3, message="body")
+        self.result = T.messages.Messages(messages=[item], topics=[], users=[], chats=[])
+        self.assertEqual([m.text async for m in c.get_chat_history(2)], ["body"])
+        self.assertEqual([m.id for m in await c.search_messages(2, limit=1)], [1])
+        self.assertEqual([m.id async for m in c.search_global()], [1])
+        self.assertEqual([m.id async for m in c.get_discussion_replies(2, 9)], [1])
+        self.assertEqual([m.id async for m in c.search_posts(hashtag="#test")], [1])
+        self.result = T.Updates(updates=[], users=[], chats=[], date=1, seq=1)
+        await c.post_story(1, types.InputStoryContentPhoto("https://example.org/p.jpg"),
+            privacy_settings=types.StoryPrivacySettingsSelectedUsers([2]))
+        rules = self.requests[-1].privacy_rules
+        self.assertIsInstance(rules[0].users[0], T.InputUser)
+        self.assertIsInstance(rules[-1], T.InputPrivacyValueDisallowAll)
+        await c.send_reaction(1, 10, "❤️")
+        self.assertEqual(len(self.requests[-1].reaction), 1)
+
+    async def test_transfers(self):
+        c = self.client
+        self.result = True
+        progress = []
+        upload = await c.save_file(io.BytesIO(b"a" * 524289), progress=lambda n, total: progress.append(n))
+        self.assertEqual(progress, [524288, 524289])
+        self.assertEqual(upload.parts, 2)
+        self.assertIsNone(await c.save_file(io.BytesIO(b"file"), progress=lambda *_: c.stop_transmission()))
+        for name in ("audio", "video", "animation", "photo", "voice", "sticker", "video_note", "document"):
+            with self.subTest(name=name):
+                await getattr(c, "send_" + name)(1, upload)
+                self.assertIsInstance(self.requests[-1], F.messages.SendMedia)
+
+        async def part(dc, location, index):
+            self.assertEqual((dc, index), (2, 0))
+            return b"file"
+
+        c.__dict__["_stream_part"] = part
+        doc = T.Document(id=4, access_hash=2, file_reference=b"", date=1, mime_type="text/plain",
+                         size=4, dc_id=2, attributes=[])
+        self.assertEqual([b async for b in c.stream_media(doc, offset=-1)], [b"file"])
+        self.assertEqual((await c.download_media(doc, in_memory=True)).read(), b"file")
+        with tempfile.TemporaryDirectory() as root:
+            dest = Path(root) / "out"
+            dest.write_bytes(b"existing")
+            await c.download_media(doc, dest, progress=lambda *_: c.stop_transmission())
+            self.assertEqual(dest.read_bytes(), b"existing")
+            self.assertEqual(list(Path(root).iterdir()), [dest])

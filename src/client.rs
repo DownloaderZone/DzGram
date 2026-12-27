@@ -281,6 +281,17 @@ impl Client {
     /// Shut down all clones, save session state and release the file lock.
     /// The Telegram session remains authorized.
     pub async fn close(&self) -> Result<()> {
+        self.shutdown(false).await
+    }
+    pub async fn log_out(&self) -> Result<()> {
+        let response = LoginQuery(self.invoke(&json!({"_":"auth.logOut"})).await?);
+        ensure!(
+            kind(&response.0) == "auth.loggedOut",
+            "logout was not confirmed"
+        );
+        self.shutdown(true).await
+    }
+    async fn shutdown(&self, discard: bool) -> Result<()> {
         self.0.stop.send_replace(true);
         self.0.transfers.close();
         let mut workers: Vec<_> = self.0.links.lock().unwrap().values().cloned().collect();
@@ -295,7 +306,14 @@ impl Client {
         self.0.media.lock().unwrap().clear();
         *self.0.login.lock().await = Login::Idle;
         let store = self.0.store.clone();
-        tokio::task::spawn_blocking(move || store.save(true)).await??;
+        tokio::task::spawn_blocking(move || {
+            if discard {
+                store.discard()
+            } else {
+                store.save(true)
+            }
+        })
+        .await??;
         failure.map_or(Ok(()), Err)
     }
     pub(crate) fn home(&self) -> i32 {
@@ -480,7 +498,7 @@ impl Client {
             json!({"_":"inputUser","user_id":peer.id.0,"access_hash":peer.hash})
         })
     }
-    pub(crate) fn peers(values: &V) -> Result<Vec<Peer>> {
+    pub fn peers(values: &V) -> Result<Vec<Peer>> {
         values
             .as_array()
             .context("expected peers")?
@@ -816,10 +834,26 @@ impl Client {
         &self,
         phone: &str,
     ) -> Result<(String, Option<String>, Option<u32>)> {
+        let r = LoginQuery(self.login_code(phone, None).await?);
+        Ok((
+            kind(&r.0["type"]).to_owned(),
+            r.0["next_type"]["_"].as_str().map(str::to_owned),
+            r.0["timeout"].as_u64().and_then(|n| u32::try_from(n).ok()),
+        ))
+    }
+    pub async fn login_code(&self, phone: &str, previous: Option<&str>) -> Result<V> {
         ensure!(!phone.trim().is_empty(), "phone is required");
         let mut state = self.0.login.lock().await;
         ensure!(!self.is_authorized().await?, "already signed in");
-        let r=self.login_rpc(json!({"_":"auth.sendCode","phone_number":phone,"api_id":self.0.api,"api_hash":self.0.hash,"settings":{"_":"codeSettings"}})).await?;
+        let query = match previous {
+            Some(hash) => {
+                json!({"_":"auth.resendCode","phone_number":phone,"phone_code_hash":hash})
+            }
+            None => {
+                json!({"_":"auth.sendCode","phone_number":phone,"api_id":self.0.api,"api_hash":self.0.hash,"settings":{"_":"codeSettings"}})
+            }
+        };
+        let r = self.login_rpc(query).await?;
         ensure!(
             kind(&r) == "auth.sentCode",
             "unexpected login response {}",
@@ -834,18 +868,51 @@ impl Client {
                     .into(),
             ),
         );
-        Ok((
-            kind(&r["type"]).to_owned(),
-            r["next_type"]["_"].as_str().map(str::to_owned),
-            r["timeout"].as_u64().and_then(|n| u32::try_from(n).ok()),
-        ))
+        Ok(r)
+    }
+    pub async fn finish_registration(&self, request: V) -> Result<User> {
+        ensure!(
+            matches!(kind(&request), "auth.signUp" | "auth.recoverPassword"),
+            "unexpected login method"
+        );
+        let mut state = self.0.login.lock().await;
+        ensure!(!self.is_authorized().await?, "already signed in");
+        let response = LoginQuery(self.login_rpc(request).await?);
+        let account = self.authorized(&response.0)?;
+        *state = Login::Idle;
+        Ok(account)
+    }
+    /// Returns a portable authorization credential. Never log the result.
+    pub async fn export_session_string(&self) -> Result<String> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let account = self.get_me().await?;
+        let dc = self.home();
+        let (key, _) = self.0.store.key(dc).context("missing session key")?;
+        let mut packed = zeroize::Zeroizing::new(Vec::with_capacity(271));
+        packed.push(dc.try_into()?);
+        packed.extend(self.0.api.to_be_bytes());
+        packed.push(0);
+        packed.extend(key.as_bytes());
+        packed.extend(account.id().0.to_be_bytes());
+        packed.push(account.is_bot() as u8);
+        Ok(URL_SAFE_NO_PAD.encode(packed.as_slice()))
     }
     /// Submit the login code. On `Ok(false)`, continue with [`Self::check_password`].
     pub async fn sign_in(&self, code: &str) -> Result<bool> {
+        self.sign_in_code(code, None).await
+    }
+    pub async fn sign_in_code(&self, code: &str, expected: Option<(&str, &str)>) -> Result<bool> {
         let mut state = self.0.login.lock().await;
         let Login::Code(phone, hash) = &*state else {
             bail!("call send_code first")
         };
+        if let Some((number, challenge)) = expected {
+            ensure!(
+                phone.trim_start_matches('+') == number.trim_start_matches('+')
+                    && hash.as_str() == challenge,
+                "login challenge mismatch"
+            );
+        }
         match self.login_rpc(json!({"_":"auth.signIn","phone_number":phone,"phone_code_hash":hash,"phone_code":code})).await{
             Ok(r)=>{self.authorized(&r)?;*state=Login::Idle;Ok(true)}
             Err(e) if crate::wire::rpc(&e)==Some((401,"SESSION_PASSWORD_NEEDED"))=>{*state=Login::Password;Ok(false)}
@@ -853,13 +920,23 @@ impl Client {
         }
     }
     pub async fn check_password(&self, password: &str) -> Result<()> {
-        use crate::crypto::srp;
         let mut state = self.0.login.lock().await;
         ensure!(
             matches!(*state, Login::Password),
             "no pending password challenge"
         );
+        let password = self.password_proof(password).await?;
+        let request = LoginQuery(json!({"_":"auth.checkPassword","password":password}));
+        self.authorized(&self.invoke(&request.0).await?)?;
+        *state = Login::Idle;
+        Ok(())
+    }
+    pub async fn password_proof(&self, password: &str) -> Result<V> {
         let v = self.invoke(&json!({"_":"account.getPassword"})).await?;
+        Self::proof(v, password).await
+    }
+    async fn proof(v: V, password: &str) -> Result<V> {
+        use crate::crypto::srp;
         let password = zeroize::Zeroizing::new(password.as_bytes().to_vec());
         let id = num(&v["srp_id"])?;
         let answer = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -878,12 +955,68 @@ impl Client {
             srp::answer(&params, &password)
         })
         .await??;
-        let request = LoginQuery(
-            json!({"_":"auth.checkPassword","password":{"_":"inputCheckPasswordSRP","srp_id":id,"A":binary(&answer.g_a),"M1":binary(&answer.m1)}}),
+        Ok(
+            json!({"_":"inputCheckPasswordSRP","srp_id":id,"A":binary(&answer.g_a),"M1":binary(&answer.m1)}),
+        )
+    }
+    pub async fn update_cloud_password(
+        &self,
+        current: Option<&str>,
+        new: Option<&str>,
+        hint: &str,
+        email: Option<&str>,
+    ) -> Result<bool> {
+        ensure!(current.is_some() || new.is_some(), "password required");
+        ensure!(
+            new.is_none_or(|p| !p.is_empty() && p != hint),
+            "empty password or unsafe hint"
         );
-        self.authorized(&self.invoke(&request.0).await?)?;
-        *state = Login::Idle;
-        Ok(())
+        let _state = self.0.login.lock().await;
+        let mut v = self.invoke(&json!({"_":"account.getPassword"})).await?;
+        if (v["has_password"] == true) != current.is_some() {
+            return Ok(false);
+        }
+        ensure!(
+            v["has_secure_values"] != true,
+            "cannot change a password protecting Telegram Passport data"
+        );
+        let mut algo = v["new_algo"].take();
+        let proof = if let Some(p) = current {
+            Self::proof(v, p).await?
+        } else {
+            json!({"_":"inputCheckPasswordEmpty"})
+        };
+        let (algo, hash) = if let Some(p) = new {
+            let password = zeroize::Zeroizing::new(p.as_bytes().to_vec());
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                ensure!(
+                    kind(&algo)
+                        == "passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow",
+                    "unsupported password algorithm"
+                );
+                let mut salt = bytes(&algo["salt1"])?;
+                salt.extend(crate::crypto::random_array::<32>());
+                algo["salt1"] = json!(binary(&salt));
+                let hash = crate::crypto::srp::verifier(
+                    num(&algo["g"])?.try_into()?,
+                    &bytes(&algo["p"])?,
+                    &salt,
+                    &bytes(&algo["salt2"])?,
+                    &password,
+                )?;
+                Ok((algo, binary(&*hash)))
+            })
+            .await??
+        } else {
+            (json!({"_":"passwordKdfAlgoUnknown"}), String::new())
+        };
+        let request = LoginQuery(
+            json!({"_":"account.updatePasswordSettings","password":proof,"new_settings":{"_":"account.passwordInputSettings","new_algo":algo,"new_password_hash":hash,"hint":hint,"email":email}}),
+        );
+        self.invoke(&request.0)
+            .await?
+            .as_bool()
+            .context("expected Telegram Bool")
     }
     // Only retry read-only synchronization calls. A failed send may already
     // have been accepted by Telegram and must not be replayed here.
@@ -1711,12 +1844,33 @@ mod tests {
         app.close().await
     }
     #[tokio::test]
+    async fn confirmed_logout_discards_session_and_releases_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("logout.dzsession");
+        for confirmed in [false, true] {
+            let client = Client::open(1, "test".into(), Some(path.clone())).await?;
+            client.flush_session().await?;
+            let link = Link::fixture(move |q| {
+                assert_eq!(kind(&q), "auth.logOut");
+                if !confirmed {
+                    bail!("unconfirmed logout");
+                }
+                Ok(json!({"_":"auth.loggedOut"}))
+            });
+            client.0.links.lock().unwrap().insert(2, Arc::new(link));
+            assert_eq!(client.log_out().await.is_ok(), confirmed);
+            client.close().await?;
+            assert_eq!(path.exists(), !confirmed);
+        }
+        Ok(())
+    }
+    #[tokio::test]
     async fn phone_login_handles_invalid_code_and_password_challenge() -> Result<()> {
         for two_step in [true, false] {
             let client = Client::open(1, "test".into(), None).await?;
             let link = Link::fixture(move |q| match kind(&q) {
                 "updates.getState" => bail!(Rpc(401, "AUTH_KEY_UNREGISTERED".into())),
-                "auth.sendCode" => Ok(
+                "auth.sendCode" | "auth.resendCode" => Ok(
                     json!({"_":"auth.sentCode","type":{"_":"auth.sentCodeTypeApp","length":5},"phone_code_hash":"fixture","next_type":{"_":"auth.codeTypeSms"},"timeout":60}),
                 ),
                 "auth.signIn" => {
@@ -1746,11 +1900,23 @@ mod tests {
             } else {
                 client.send_code("+15550100").await?;
             }
+            client.login_code("+15550100", Some("fixture")).await?;
+            assert!(
+                client
+                    .sign_in_code("12345", Some(("15550100", "wrong")))
+                    .await
+                    .is_err()
+            );
             assert_eq!(
                 client.sign_in("00000").await.unwrap_err().to_string(),
                 "400 PHONE_CODE_INVALID"
             );
-            assert_eq!(client.sign_in("12345").await?, !two_step);
+            assert_eq!(
+                client
+                    .sign_in_code("12345", Some(("15550100", "fixture")))
+                    .await?,
+                !two_step
+            );
             assert_eq!(client.me(), (!two_step).then_some(PeerId(12)));
             assert!(matches!(*client.0.login.lock().await, Login::Password) == two_step);
             assert!(client.sign_in("12345").await.is_err());

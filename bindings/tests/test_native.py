@@ -432,6 +432,13 @@ asyncio.run(main())
                     )
                     defaults = [None] * (len(args.args) - len(args.defaults)) + args.defaults
                     for p, value in zip(params.values(), defaults + args.kw_defaults):
+                        if value is not None and ast.unparse(value) == "utils.zero_datetime()":
+                            self.assertEqual(p.default, dzgram.utils.zero_datetime())
+                            continue
+                        if value is not None and ast.unparse(value).startswith("enums."):
+                            _, enum, member = ast.unparse(value).split(".")
+                            self.assertIs(p.default, getattr(getattr(dzgram.enums, enum), member))
+                            continue
                         if value is not None and ast.unparse(value) == "enums.ListenerTypes.MESSAGE":
                             self.assertIs(p.default, dzgram.enums.ListenerTypes.MESSAGE)
                             continue

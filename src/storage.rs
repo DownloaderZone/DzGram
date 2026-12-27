@@ -241,6 +241,18 @@ impl Store {
         let mut guard = self.file.lock().unwrap();
         self.persist(&mut guard, release)
     }
+    pub(crate) fn discard(&self) -> Result<()> {
+        let mut guard = self.file.lock().unwrap();
+        if let Backing::Disk { path, .. } = &*guard
+            && let Err(e) = std::fs::remove_file(path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        *self.data.lock().unwrap() = State::default();
+        *guard = Backing::Closed;
+        Ok(())
+    }
     fn persist(&self, guard: &mut Backing, release: bool) -> Result<()> {
         if matches!(*guard, Backing::Closed) {
             ensure!(release, "session closed");

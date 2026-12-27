@@ -135,6 +135,17 @@ impl Client {
         photo: bool,
     ) -> Result<Message> {
         let peer = self.resolve_peer(chat).await?;
+        let file = self.save_file(path).await?;
+        let media = if photo {
+            json!({"_":"inputMediaUploadedPhoto","file":file})
+        } else {
+            json!({"_":"inputMediaUploadedDocument","file":file,"mime_type":"application/octet-stream","attributes":[{"_":"documentAttributeFilename","file_name":file["name"]}]})
+        };
+        self.send(peer, InputMessage::new().text(caption).media(media))
+            .await
+    }
+    /// Upload without sending a message. Returns an InputFile or InputFileBig.
+    pub async fn save_file(&self, path: &Path) -> Result<serde_json::Value> {
         let (_permit, mut window) = self.transfer().await?;
         let mut f = File::open(path).await?;
         let size = usize::try_from(f.metadata().await?.len())?;
@@ -201,24 +212,49 @@ impl Client {
             .file_name()
             .context("missing file name")?
             .to_string_lossy();
-        let file = json!({"_":if big{"inputFileBig"}else{"inputFile"},"id":id,"parts":parts,"name":name,"md5_checksum":format!("{:x}",hash.finalize())});
-        let media = if photo {
-            json!({"_":"inputMediaUploadedPhoto","file":file})
+        Ok(if big {
+            json!({"_":"inputFileBig","id":id,"parts":parts,"name":name})
         } else {
-            json!({"_":"inputMediaUploadedDocument","file":file,"mime_type":"application/octet-stream","attributes":[{"_":"documentAttributeFilename","file_name":name}]})
-        };
-        self.send(peer, InputMessage::new().text(caption).media(media))
-            .await
+            json!({"_":"inputFile","id":id,"parts":parts,"name":name,"md5_checksum":format!("{:x}",hash.finalize())})
+        })
     }
-    async fn first_remote_part(
+    /// Read one aligned MiB directly from the origin datacenter.
+    pub async fn stream_part(
+        &self,
+        dc: i32,
+        location: serde_json::Value,
+        index: u32,
+    ) -> Result<Vec<u8>> {
+        ensure!((1..=5).contains(&dc) && index < 4096, "invalid file range");
+        ensure!(
+            matches!(
+                kind(&location),
+                "inputDocumentFileLocation" | "inputPhotoFileLocation"
+            ),
+            "invalid file location"
+        );
+        let (_permit, _) = self.transfer().await?;
+        let location = request(&location)?;
+        let response = self
+            .remote_part(dc, &location, u64::from(index) << 20, 1 << 20, false)
+            .await?;
+        let data = payload(&response)?;
+        ensure!(data.len() <= 1 << 20, "oversized file part");
+        Ok(data.to_vec())
+    }
+    async fn remote_part(
         &self,
         dc: i32,
         location: &[u8],
+        offset: u64,
         limit: usize,
         cdn: bool,
     ) -> Result<Vec<u8>> {
         let link = self.link(dc)?;
-        match link.invoke(download_request(location, 0, limit, cdn)).await {
+        match link
+            .invoke(download_request(location, offset, limit, cdn))
+            .await
+        {
             Err(e)
                 if dc != self.home()
                     && crate::wire::rpc(&e) == Some((401, "AUTH_KEY_UNREGISTERED")) =>
@@ -231,7 +267,8 @@ impl Client {
                     &json!({"_":"auth.importAuthorization","id":auth["id"],"bytes":auth["bytes"]}),
                 )
                 .await?;
-                link.invoke(download_request(location, 0, limit, cdn)).await
+                link.invoke(download_request(location, offset, limit, cdn))
+                    .await
             }
             result => result,
         }
@@ -326,9 +363,7 @@ impl Message {
         let mut pending = VecDeque::with_capacity(window);
         if dc != self.client.home() {
             pending.push_back(Chunk::Ready(
-                self.client
-                    .first_remote_part(dc, &location, limit, cdn)
-                    .await,
+                self.client.remote_part(dc, &location, 0, limit, cdn).await,
             ));
             next = limit as u64;
         }
@@ -340,11 +375,7 @@ impl Message {
         while expected != Some(written) {
             if matches!(pending.front(), Some(Chunk::Retry)) {
                 pending[0] = if written == 0 && dc != self.client.home() {
-                    Chunk::Ready(
-                        self.client
-                            .first_remote_part(dc, &location, limit, cdn)
-                            .await,
-                    )
+                    Chunk::Ready(self.client.remote_part(dc, &location, 0, limit, cdn).await)
                 } else {
                     Chunk::Pending(
                         links[lane(written, window)]

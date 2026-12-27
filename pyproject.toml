@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "dzgram"
-version = "3.0.0a16"
+version = "3.0.0a17"
 description = "Async Telegram MTProto client powered by Rust"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -30,6 +30,7 @@ include = [
     { path = "tools/soak.py", format = "sdist" },
     { path = "tools/check_channel.py", format = "sdist" },
     { path = "bindings/tests/test_native.py", format = "sdist" },
+    { path = "bindings/tests/test_legacy.py", format = "sdist" },
     { path = "CONTRIBUTING.md", format = "sdist" },
 ]
 exclude = [
