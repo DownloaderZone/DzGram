@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "dzgram"
-version = "3.0.0-alpha.18"
+version = "3.0.0-alpha.19"
 dependencies = [
  "anyhow",
  "base64",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "dzgram-python"
-version = "3.0.0-alpha.18"
+version = "3.0.0-alpha.19"
 dependencies = [
  "dzgram",
  "pyo3",

@@ -114,7 +114,10 @@ class Groups:
     async def create_community(self, title, peer_id, about=None, hidden=False):
         r = await self.invoke(F.communities.Create(title=title, peer=await self.resolve_peer(peer_id),
                                                    about=about, hidden=hidden))
-        return dialogs(self, r.chats)[0]
+        for chat in r.chats:
+            if isinstance(chat, T.Community):
+                return dialogs(self, [chat])[0]
+        raise ValueError("community creation returned no community")
 
     async def get_joined_communities(self):
         return dialogs(self, (await self.invoke(F.communities.GetJoinedCommunities())).chats)

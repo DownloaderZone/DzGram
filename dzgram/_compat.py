@@ -96,13 +96,17 @@ async def _dialogs(client, limit, pinned_only, chat_list, offset_date, offset_me
         dates = {(_peer_key(m.peer_id), m.id): m.date for m in result.messages if hasattr(m, "date")}
         last = None
         for entry in result.dialogs:
-            if not isinstance(entry, T.Dialog):
+            if isinstance(entry, T.DialogCommunity):
+                key = -1000000000000 - entry.community_id
+            elif isinstance(entry, T.Dialog):
+                key = _peer_key(entry.peer)
+            else:
                 continue
-            key = _peer_key(entry.peer)
             if key in seen or key not in lookup:
                 continue
             seen.add(key)
-            last = key, entry.top_message
+            if isinstance(entry, T.Dialog):
+                last = key, entry.top_message
             yield lookup[key]
             left -= 1
             if not left:

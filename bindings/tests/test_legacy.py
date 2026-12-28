@@ -28,6 +28,26 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.__dict__.update(invoke=invoke, resolve_peer=resolve)
 
+    async def test_mixed_community_dialogs(self):
+        notify = T.PeerNotifySettings()
+        community = T.Community(id=8, title="Community", photo=T.ChatPhotoEmpty(), date=1)
+        private = T.CommunityForbidden(id=9, title="Private")
+        channel = T.Channel(id=7, title="Channel", photo=T.ChatPhotoEmpty(), date=1)
+        regular = T.Dialog(peer=T.PeerChannel(channel_id=7), top_message=12,
+            read_inbox_max_id=0, read_outbox_max_id=0, unread_count=0, unread_mentions_count=0,
+            unread_reactions_count=0, unread_poll_votes_count=0, notify_settings=notify)
+        self.result = T.messages.Dialogs(users=[T.User(id=8)], chats=[community, private, channel],
+            messages=[], dialogs=[T.DialogCommunity(community_id=8, notify_settings=notify),
+                regular, T.DialogCommunity(community_id=9, notify_settings=notify)])
+        rows = await self.client.get_dialogs(100)
+        self.assertEqual([(d.id, d.name) for d in rows], [
+            (-1000000000008, "Community"), (-1000000000007, "Channel"), (-1000000000009, "Private")])
+        self.assertEqual([d.name async for d in self.client.get_dialogs(limit=2)], ["Community", "Channel"])
+        self.result = T.messages.Chats(chats=[community, private])
+        self.assertEqual([d.name for d in await self.client.get_joined_communities()], ["Community", "Private"])
+        self.result = T.Updates(updates=[], users=[], chats=[channel, community], date=1, seq=1)
+        self.assertEqual((await self.client.create_community("Community", -1)).id, -1000000000008)
+
     async def test_layer_238(self):
         self.assertEqual(len(raw._classes), 2698)  # vector is a built-in type
         self.assertEqual(sum(cls._function for cls in raw._classes.values()), 907)

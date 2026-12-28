@@ -98,7 +98,7 @@ if status is False:
 See the [generated Python API](docs/python.md) for signatures and defaults.
 For a migration inventory, run `python tools/legacy_coverage.py` in a clone
 with the legacy `dev` commit `98d1e80` available. Add `--differences` for
-parameter names, kinds and defaults. `3.0.0a18` exposes **350 of 357 legacy
+parameter names, kinds and defaults. `3.0.0a19` exposes **350 of 357 legacy
 Client method names**. 340 parameter lists match exactly. For example,
 `sign_in(code)` and `sign_in(phone_number,
 phone_code_hash, phone_code)` both work after `send_code`. An exported

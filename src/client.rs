@@ -34,7 +34,11 @@ impl PeerId {
             "peerChannel" => (-CHANNEL).checked_sub(positive("channel_id")?)?,
             "user" | "userEmpty" => positive("id")?,
             "chat" | "chatForbidden" | "chatEmpty" => group("id")?,
-            "channel" | "channelForbidden" => (-CHANNEL).checked_sub(positive("id")?)?,
+            // Layer 238 community RPCs address communities through InputChannel.
+            "channel" | "channelForbidden" | "community" | "communityForbidden" => {
+                (-CHANNEL).checked_sub(positive("id")?)?
+            }
+            "dialogCommunity" => (-CHANNEL).checked_sub(positive("community_id")?)?,
             _ => return None,
         };
         (id != i64::MIN && id != 0).then_some(Self(id))
@@ -647,7 +651,12 @@ impl Client {
             let dialogs = list(&v["dialogs"]);
             let data = self.0.store.data.lock().unwrap();
             for d in dialogs {
-                if let Some(id) = PeerId::parse(&d["peer"])
+                let peer = if kind(d) == "dialogCommunity" {
+                    d
+                } else {
+                    &d["peer"]
+                };
+                if let Some(id) = PeerId::parse(peer)
                     && let Some(p) = data.peers.get(&id.0)
                 {
                     result.push(Peer(id, p.clone()));
@@ -657,7 +666,10 @@ impl Client {
                 }
             }
             drop(data);
-            let Some(last) = dialogs.last() else { break };
+            // Community headers have no top_message and cannot supply a cursor.
+            let Some(last) = dialogs.iter().rev().find(|d| kind(d) == "dialog") else {
+                break;
+            };
             if kind(&v) != "messages.dialogsSlice" {
                 break;
             }
@@ -1358,6 +1370,39 @@ mod tests {
         );
         assert!(app.accept_terms_of_service("terms").await?);
         assert_eq!(app.send_recovery_code().await?, "x***");
+        app.close().await
+    }
+    #[tokio::test]
+    async fn community_dialogs_and_channel_cursor() -> Result<()> {
+        let app = Client::open(1, "hash".into(), None).await?;
+        let link = Link::fixture(|q| {
+            assert_eq!(kind(&q), "messages.getDialogs");
+            if q["offset_id"] == 0 {
+                Ok(json!({"_":"messages.dialogsSlice","count":3,
+                    "dialogs":[{"_":"dialog","peer":{"_":"peerChannel","channel_id":7},"top_message":12,
+                        "read_inbox_max_id":0,"read_outbox_max_id":0,"unread_count":0,"unread_mentions_count":0,
+                        "unread_reactions_count":0,"unread_poll_votes_count":0,"notify_settings":{"_":"peerNotifySettings"}},
+                        {"_":"dialogCommunity","community_id":8,"notify_settings":{"_":"peerNotifySettings"}}],
+                    "chats":[{"_":"channel","id":7,"access_hash":41,"title":"Channel","date":1,"photo":{"_":"chatPhotoEmpty"}},
+                             {"_":"community","id":8,"access_hash":42,"title":"Group","date":1,"photo":{"_":"chatPhotoEmpty"}}],
+                    "users":[],"messages":[{"_":"message","peer_id":{"_":"peerChannel","channel_id":7},"id":12,"date":9,"message":"test"}]}))
+            } else {
+                assert_eq!(q["offset_peer"]["channel_id"], 7);
+                assert_eq!(q["offset_date"], 9);
+                Ok(json!({"_":"messages.dialogs","messages":[],"users":[],
+                    "dialogs":[{"_":"dialogCommunity","community_id":9,"notify_settings":{"_":"peerNotifySettings"}}],
+                    "chats":[{"_":"communityForbidden","id":9,"title":"Private"}]}))
+            }
+        });
+        app.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let rows = app.get_dialogs(3).await?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].name(), Some("Group"));
+        assert_eq!(rows[2].id(), PeerId(-CHANNEL - 9));
+        assert_eq!(app.peer_ref(rows[1].id()).channel()["access_hash"], 42);
+        for id in [0, -1, i64::MAX] {
+            assert!(Client::peers(&json!([{"_":"community","id":id}])).is_err());
+        }
         app.close().await
     }
     #[tokio::test]
