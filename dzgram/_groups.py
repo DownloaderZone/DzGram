@@ -1,6 +1,6 @@
 """Chat invite, community, and feed operations."""
 from . import types
-from ._bridge import F, T, channel, date, dialogs, timestamp, user, users
+from ._bridge import F, T, channel, date, dialogs, formatted, timestamp, user, users
 
 
 def _invite(client, invite, people=()):
@@ -153,8 +153,59 @@ class Groups:
             reject=reject))
 
     async def delete_folder(self, folder_id):
-        await self.invoke(F.folders.DeleteFolder(folder_id=folder_id))
-        return True
+        if type(folder_id) is not int or folder_id < 2:
+            raise ValueError("expected a custom folder ID")
+        return await self.invoke(F.messages.UpdateDialogFilter(id=folder_id))
+
+    async def get_feed(self, filter_id=0, limit=50, *, offset_position=None, add_offset=0,
+                       max_position=None, min_position=None, offset_to_max_read=False, hash=0):
+        """Fetch the chronological feed without changing the saved sources."""
+        return await self.invoke(F.feed.GetFeed(filter_id=filter_id, limit=limit, add_offset=add_offset,
+            offset_to_max_read=offset_to_max_read, offset_position=offset_position, min_position=min_position,
+            max_position=max_position, hash=hash))
+
+    async def set_feed_sources(self, *, exclude_archive, filter_ids=None):
+        """Omit filter_ids to preserve folders, or pass [] to include all folders."""
+        if type(exclude_archive) is not bool:
+            raise TypeError("exclude_archive must be a boolean")
+        settings = T.FeedSourcesSettings(exclude_archive=exclude_archive,
+            filter_ids=list(filter_ids) if filter_ids is not None else None)
+        result = await self.invoke(F.feed.GetFeed(filter_id=0, settings=settings, limit=1, add_offset=0, hash=0))
+        return result.settings
+
+    async def read_feed(self, max_position, filter_id=0):
+        return await self.invoke(F.feed.ReadFeed(filter_id=filter_id, max_position=max_position))
+
+    async def get_for_you_feed(self, limit=50, query=None, refresh=False):
+        if not 1 <= limit <= 200:
+            raise ValueError("expected a limit of 1–200 recommended posts")
+        return await self.invoke(F.feed.GetForYou(limit=limit, query=query, refresh=refresh))
+
+    async def get_feed_sponsored_messages(self, for_you=False):
+        return await self.invoke(F.feed.GetSponsoredMessages(for_you=for_you))
+
+    async def set_feed_for_you_settings(self, translate_to_lang, do_not_translate_langs=None):
+        """Pass None to disable translation, and [] to clear language exclusions."""
+        if isinstance(do_not_translate_langs, str):
+            raise TypeError("expected a list of language codes")
+        return await self.invoke(F.feed.SetForYouSettings(translate_to_lang=translate_to_lang,
+            do_not_translate_langs=do_not_translate_langs))
+
+    async def translate_feed_posts(self, posts, to_language_code):
+        """Translate a list of (chat, message ID) pairs, formatted texts or raw inputs."""
+        if not isinstance(posts, (tuple, list)) or not posts:
+            raise ValueError("expected a nonempty list of feed posts")
+        values = []
+        for post in posts:
+            if isinstance(post, tuple) and len(post) == 2:
+                post = T.InputFeedPost(peer=await self.resolve_peer(post[0]), msg_id=post[1])
+            elif isinstance(post, (str, types.FormattedText, T.TextWithEntities)):
+                post = T.InputFeedPostText(text=await formatted(self, post))
+            elif not isinstance(post, (T.InputFeedPost, T.InputFeedPostText)):
+                raise TypeError("unsupported feed post")
+            values.append(post)
+        response = await self.invoke(F.feed.TranslatePosts(posts=values, to_lang=to_language_code))
+        return [types.FormattedText(row.text, row.entities) for row in response.result]
 
     async def like_feed_post(self, chat_id, message_id):
         return await self.invoke(F.feed.LikePost(peer=await self.resolve_peer(chat_id), msg_id=message_id))

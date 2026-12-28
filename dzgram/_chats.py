@@ -213,7 +213,13 @@ class Chats:
         return dialogs(self, r.chats)
 
     async def get_all_chats(self, except_ids=None):
-        return dialogs(self, (await self.invoke(F.messages.GetAllChats(except_ids=except_ids or []))).chats)
+        excluded = set(except_ids or ())
+        result = {}
+        for folder in (0, 1):
+            async for chat in self.get_dialogs(chat_list=folder):
+                if chat.id < 0 and chat.id not in excluded:
+                    result.setdefault(chat.id, chat)
+        return list(result.values())
 
     async def get_video_chat_rtmp_url(self, chat_id, replace=False):
         peer = await self.resolve_peer(chat_id)

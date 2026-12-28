@@ -3,7 +3,7 @@
 [Python API](docs/python.md) · [Transfer benchmarks](#transfer-performance) ·
 [Build the docs](CONTRIBUTING.md)
 
-DzGram implements Telegram MTProto and the layer 240 schema in Rust on Tokio.
+DzGram implements Telegram MTProto and the [layer 238 schema](https://corefork.telegram.org/schema?layer=238) in Rust on Tokio.
 Python imports the same client through PyO3. The wheel has no Python runtime
 dependencies. [WarpCrypto](https://docs.rs/warpcrypto/) handles AES-IGE and
 MTProto 2.0 packet packing and verification. DzGram implements Telegram's key
@@ -98,10 +98,9 @@ if status is False:
 See the [generated Python API](docs/python.md) for signatures and defaults.
 For a migration inventory, run `python tools/legacy_coverage.py` in a clone
 with the legacy `dev` commit `98d1e80` available. Add `--differences` for
-parameter names, kinds and defaults. `3.0.0a17` exposes all **357 legacy
-Client method names**. 347 parameter lists match exactly in this comparison.
-The other ten retain additional calling forms or use different default
-expressions. For example, `sign_in(code)` and `sign_in(phone_number,
+parameter names, kinds and defaults. `3.0.0a18` exposes **350 of 357 legacy
+Client method names**. 340 parameter lists match exactly. For example,
+`sign_in(code)` and `sign_in(phone_number,
 phone_code_hash, phone_code)` both work after `send_code`. An exported
 session string grants account access; protect it like a password.
 
@@ -113,14 +112,35 @@ Streams and callbacks process individual parts. `stop_transmission()` inside
 a progress callback cancels the transfer.
 
 Behavioral compatibility is partial. Stories, some payment, community and
-business results, and ephemeral messages may expose raw TL objects. The
-current layer lacks a paid broadcast flag on `messages.sendMedia`. Business
+business results, and ephemeral messages may expose raw TL objects. Business
 and inline requests use the home datacenter; cross-DC routing is unverified.
 Cloud password changes refuse accounts with Telegram Passport data.
 Chat settings and photo deletion can return booleans even when
 Telegram supplies a service message. `export_chat_invite_link` revokes the
 previous primary link. Omitting `invite_link` in bulk approval or decline
 applies the action to all pending requests for that chat.
+
+### Layer 238 migration
+
+The [published layer](https://corefork.telegram.org/api/layers/#layer-238)
+provides 907 functions and 1,791 constructors plus the built-in vector.
+`get_sim_bind_state`, `report_sim_state`, `import_card`, `get_stats_url`,
+`get_web_view_result`, `set_web_view_result` and `request_recurring_payment`
+were removed because this schema has no corresponding RPCs. Use
+`forward_message(chat_id, from_chat_id, message_id)` for single-message
+forwarding. `get_all_chats` now scans main and archived dialogs, `get_share_theme`
+reads full user/channel information, and `delete_folder` removes a custom
+dialog filter. Media sends support `allow_paid_broadcast=True`, which can
+spend Telegram Stars.
+
+`get_feed()` reads the chronological feed. Only `set_feed_sources` changes
+its saved sources. `get_for_you_feed()`, `set_feed_for_you_settings`,
+`translate_feed_posts`, `read_feed` and `get_feed_sponsored_messages` cover
+recommendations, translation, read positions and sponsors. `get_staking_info()`
+returns the wallet balances and optional profit fields. SIM diagnostics are
+never collected automatically. `report_sim_bind_diagnostics(events)` requires
+explicit events and an enabled per-account configuration flag. Receive
+`UpdateSimBindState` and `UpdateForYouSettings` via `on_raw_update`.
 
 `leave_chat` returns a boolean. `get_forum_topics` is an async iterator;
 topic creators and last messages expose summaries. Sticker and effect

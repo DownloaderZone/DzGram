@@ -19,11 +19,19 @@ class Accounts:
         config = await self.invoke(F.help.GetAppConfig(hash=0))
         return next((_option(item.value) for item in config.config.value if item.key == name), None)
 
-    async def get_sim_bind_state(self):
-        return await self.invoke(F.account.GetSimBindState())
+    async def report_sim_bind_diagnostics(self, events):
+        """Send only explicitly supplied events when this account enables diagnostics."""
+        if not isinstance(events, (list, tuple)) or not 1 <= len(events) <= 20:
+            raise ValueError("provide between 1 and 20 SIM diagnostic events")
+        if not all(isinstance(event, T.InputSimBindDiagnosticEvent) for event in events):
+            raise TypeError("expected InputSimBindDiagnosticEvent")
+        if await self.get_option("sim_bind_diagnostics") is not True:
+            raise ValueError("SIM binding diagnostics are disabled for this account")
+        return await self.invoke(F.account.ReportSimBindDiagnostics(events=list(events)))
 
-    async def report_sim_state(self, sim_present=None, sim_changed=None, sim=None):
-        return await self.invoke(F.account.ReportSimState(sim_present=sim_present, sim_changed=sim_changed, sim=sim))
+    async def get_staking_info(self):
+        """Return Telegram's wallet staking balances, round and profit fields."""
+        return await self.invoke(F.wallet.GetStakingInfo())
 
     async def send_code(self, phone_number):
         return await self._login_code(phone_number.strip(" +"))

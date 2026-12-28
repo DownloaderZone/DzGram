@@ -255,12 +255,6 @@ class Compat:
         req = F.messages.UpdatePinnedMessage(peer=await self.resolve_peer(chat_id), id=message_id, unpin=True)
         return bool(await invoke(self, req, business_connection_id))
 
-    async def forward_message(self, chat_id, message_id, *extra):
-        if extra:
-            return await self._native_forward_message(chat_id, message_id, *extra)
-        return updated(self, await self.invoke(F.messages.ForwardMessage(peer=await self.resolve_peer(chat_id),
-            id=message_id, random_id=random_id())), None)
-
     async def forward_messages(self, chat_id, from_chat_id, message_ids, message_thread_id=None,
             disable_notification=None, protect_content=None, allow_paid_broadcast=None, paid_message_star_count=None,
             reply_parameters=None, send_copy=None, remove_caption=None, video_start_timestamp=None, send_as=None,

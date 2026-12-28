@@ -166,13 +166,3 @@ class Business:
     async def withdraw_star_gift(self, stargift, tmp_password, keep_on_profile=False):
         return await self.invoke(F.payments.WithdrawStarGift(stargift=await write(self, stargift),
             tmp_password=tmp_password, keep_on_profile=keep_on_profile))
-
-    async def request_recurring_payment(self, user_id, recurring_init_charge, invoice_media):
-        media = await write(self, invoice_media, chat_id=user_id)
-        if isinstance(media, tuple):
-            media = media[0]
-        if not isinstance(media, T.InputMediaInvoice):
-            raise TypeError("invoice media required")
-        await self.invoke(F.payments.RequestRecurringPayment(user_id=await user(self, user_id),
-            recurring_init_charge=recurring_init_charge, invoice_media=media))
-        return True

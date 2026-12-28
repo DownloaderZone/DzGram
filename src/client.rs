@@ -1296,7 +1296,6 @@ mod tests {
         let link = Link::fixture(|q| {
             let user = json!({"_":"user","id":7,"first_name":"Example","access_hash":35});
             Ok(match kind(&q) {
-                "contacts.importCard" => user,
                 "contacts.addContact" | "contacts.deleteContacts" => {
                     if kind(&q) == "contacts.addContact" {
                         assert_eq!(q["id"]["access_hash"], 35);
@@ -1327,11 +1326,6 @@ mod tests {
             })
         });
         app.0.links.lock().unwrap().insert(2, Arc::new(link));
-        assert_eq!(app.import_card(&[1, 2]).await?.id(), PeerId(7));
-        assert_eq!(
-            app.add_contact("7", "Example", "", "", false).await?.id(),
-            PeerId(7)
-        );
         let contact = crate::PhoneContact {
             client_id: 12,
             phone: "+123".into(),
@@ -1341,6 +1335,10 @@ mod tests {
         assert_eq!(
             app.import_contacts(&[contact]).await?["retry_contacts"][0],
             13
+        );
+        assert_eq!(
+            app.add_contact("7", "Example", "", "", false).await?.id(),
+            PeerId(7)
         );
         assert_eq!(
             app.delete_contacts(&["7".into()]).await?.unwrap()[0].id(),

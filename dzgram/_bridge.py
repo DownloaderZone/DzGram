@@ -145,8 +145,6 @@ async def sending(client, args):
 async def send(client, media, args):
     text = await formatted(client, args.get("caption") or "", args.get("parse_mode"), args.get("caption_entities"))
     fields = await sending(client, args)
-    if fields.pop("allow_paid_floodskip"):
-        raise ValueError("layer 240 does not support paid broadcast on messages.sendMedia")
     request = F.messages.SendMedia(**fields, media=media, random_id=random_id(),
         message=text.text, entities=text.entities or None, reply_markup=await write(client, args.get("reply_markup")))
     return await sent(client, request, args.get("business_connection_id"))

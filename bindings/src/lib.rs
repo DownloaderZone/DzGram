@@ -1195,12 +1195,6 @@ impl Client {
             record(c.import_contacts(&contacts).await?, None)
         })
     }
-    fn import_card<'a>(&self, py: Python<'a>, export_card: Vec<i32>) -> Awaitable<'a> {
-        let c = self.0.clone();
-        run(py, async move {
-            Ok(User::from(c.import_card(&export_card).await?))
-        })
-    }
     #[pyo3(signature=(revoke=false,temporary=false))]
     fn export_no_paid_messages_token<'a>(
         &self,

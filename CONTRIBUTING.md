@@ -5,6 +5,12 @@ Update `dzgram/_native.pyi` and `bindings/tests/` when the Python API changes.
 Keep `src/api.tl`, `src/tl.rs` and the layer tests in sync. The transport and
 key negotiation live in `src/wire.rs` and `src/auth.rs`.
 
+Run `python tools/sync_schema.py` for the offline schema check. To regenerate
+`src/api.tl`, run `python tools/sync_schema.py --update`. It checks the
+layer-specific Telegram TL against the JSON schema and the pinned digest
+before writing. For a layer change, review the upstream changes and digest,
+then update the pin, adapters, version, tests and documentation together.
+
 Run in a fresh Python virtual environment with stable Rust on `PATH`:
 
 ```sh

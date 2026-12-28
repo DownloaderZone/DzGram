@@ -17,9 +17,27 @@ fn native_schema_covers_dzgram_layer() {
     {
         if let Some((name, rest)) = line.split_once('#') {
             let id = u32::from_str_radix(rest.split_whitespace().next().unwrap(), 16).unwrap();
-            assert_ne!(tl::name_for_id(id), "(unknown)", "missing {name}");
+            assert_eq!(tl::name_for_id(id), name, "missing or conflicting {name}");
         }
     }
+}
+
+#[test]
+fn layer_238_channel_gap_with_embedded_message() -> Result<()> {
+    use dzgram::tl;
+    assert_eq!(tl::LAYER, 238);
+    let bytes: Vec<u8> = [0x97926e24_u32, 7, 11, 0, 42, 8, 100, 0x90a6ca84, 0, 8]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let update = tl::decode(&bytes)?;
+    assert_eq!(update["_"], "updateChannelTooLong");
+    assert_eq!(update["last_message"]["id"], 8);
+    assert_eq!(update["pts"], 42);
+    assert_eq!(tl::encode(&update)?, bytes);
+    assert_eq!(tl::name_for_id(0x57af76ca), "(unknown)");
+    assert_eq!(tl::name_for_id(0x0330e77f), "messages.sendMedia");
+    Ok(())
 }
 
 #[tokio::test]

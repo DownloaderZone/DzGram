@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from dzgram import Client, Message, types
+from dzgram import Client, Message, raw, types
 from dzgram._bridge import F, T
 
 
@@ -27,6 +27,62 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             return T.InputPeerUser(user_id=key, access_hash=3)
 
         self.client.__dict__.update(invoke=invoke, resolve_peer=resolve)
+
+    async def test_layer_238(self):
+        self.assertEqual(len(raw._classes), 2698)  # vector is a built-in type
+        self.assertEqual(sum(cls._function for cls in raw._classes.values()), 907)
+        for key in ("contacts.importCard", "messages.getStatsURL", "account.reportSimState",
+                    "agent.connect", "messages.getAllChats", "folders.deleteFolder", "messages.forwardMessage"):
+            self.assertNotIn(key, raw._classes)
+        with self.assertRaises(TypeError):
+            F.contacts.Block(id=T.InputPeerSelf(), until_date=10)
+        await self.client.send_dice(1, allow_paid_broadcast=True)
+        data = self.requests[-1].write()
+        self.assertEqual(int.from_bytes(data[:4], "little"), 0x0330E77F)
+        self.assertEqual(int.from_bytes(data[4:8], "little"), 1 << 19)
+        await self.client.delete_folder(5)
+        self.assertIsInstance(self.requests[-1], F.messages.UpdateDialogFilter)
+        self.assertIsNone(self.requests[-1].filter)
+        self.result = SimpleNamespace(full_chat=SimpleNamespace(share_theme="theme"))
+        self.assertEqual(await self.client.get_share_theme(-1), "theme")
+        self.assertIsInstance(self.requests[-1], F.channels.GetFullChannel)
+
+    async def test_feed_238(self):
+        c = self.client
+        settings = T.FeedSettings(filter_ids=[4], exclude_archive=True)
+        self.result = T.feed.FeedMessagesNotModified(settings=settings)
+        await c.get_feed(filter_id=4)
+        self.assertIsNone(self.requests[-1].settings)
+        self.assertIs(await c.set_feed_sources(exclude_archive=True, filter_ids=[]), settings)
+        self.assertEqual(self.requests[-1].settings.filter_ids, [])
+        self.assertEqual(self.requests[-1].limit, 1)
+        await c.set_feed_sources(exclude_archive=False)
+        self.assertIsNone(self.requests[-1].settings.filter_ids)
+        await c.set_feed_for_you_settings("en", ["de"])
+        self.assertEqual(self.requests[-1].translate_to_lang, "en")
+        await c.read_feed(T.FeedPosition(date=4, peer=T.PeerChannel(channel_id=1), id=12))
+        await c.get_for_you_feed(refresh=True)
+        await c.get_feed_sponsored_messages(for_you=True)
+        self.result = T.messages.TranslateResult(result=[T.TextWithEntities(text="hello", entities=[])])
+        translated = await c.translate_feed_posts([(-1, 12), "bonjour"], "en")
+        self.assertEqual(translated[0].text, "hello")
+        self.assertIsInstance(self.requests[-1].posts[0], T.InputFeedPost)
+        self.assertIsInstance(self.requests[-1].posts[1], T.InputFeedPostText)
+        self.result = T.WalletStakingInfo(apr=1.5, staked=5, available=4, pending_ton=0, round_closes_at=1,
+            daily_profit=2, monthly_profit=30, earned_total=42)
+        self.assertEqual((await c.get_staking_info()).earned_total, 42)
+
+    async def test_sim_diagnostics_require_account_flag(self):
+        event = T.InputSimBindDiagnosticEvent(event_id="fixture", trigger="test", network="wifi", client_date=1)
+        self.result = T.help.AppConfig(hash=1, config=T.JsonObject(value=[]))
+        with self.assertRaises(ValueError):
+            await self.client.report_sim_bind_diagnostics([event])
+        self.assertEqual(len(self.requests), 1)
+        self.assertIsInstance(self.requests[0], F.help.GetAppConfig)
+        self.result.config.value.append(T.JsonObjectValue(key="sim_bind_diagnostics", value=T.JsonBool(value=True)))
+        await self.client.report_sim_bind_diagnostics([event])
+        self.assertIsInstance(self.requests[-1], F.account.ReportSimBindDiagnostics)
+        self.assertEqual(self.requests[-1].events, [event])
 
     async def test_messages(self):
         c = self.client

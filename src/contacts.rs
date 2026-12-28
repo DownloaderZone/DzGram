@@ -49,16 +49,6 @@ impl Client {
         }
         Ok(Some(Self::peers(&r["users"])?))
     }
-    pub async fn import_card(&self, card: &[i32]) -> Result<User> {
-        ensure!(
-            !card.is_empty() && card.len() <= 1024,
-            "invalid contact card"
-        );
-        self.contact_user(
-            self.invoke(&json!({"_":"contacts.importCard","export_card":card}))
-                .await?,
-        )
-    }
     pub async fn import_contacts(&self, contacts: &[PhoneContact]) -> Result<Value> {
         ensure!(
             (1..=500).contains(&contacts.len()),

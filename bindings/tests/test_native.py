@@ -313,7 +313,7 @@ asyncio.run(main())
         self.assertEqual(contact.phone, "+123")
         async with await Client.open(1, "hash") as app:
             for call in (app.import_contacts([contact, contact]), app.add_contact("me", ""),
-                         app.delete_contacts([]), app.import_card([]), app.import_no_paid_messages_token(1, ""),
+                         app.delete_contacts([]), app.import_no_paid_messages_token(1, ""),
                          app.search_chats(""), app.create_channel(""), app.create_supergroup("x", "", -1),
                          app.join_chat("t.me/+"), app.delete_channel(-1), app.delete_supergroup(1),
                          app.set_personal_chat("me"), app.get_chat_members_count(1),
@@ -455,7 +455,7 @@ asyncio.run(main())
     def test_public_imports(self):
         self.assertIs(Client, dzgram._native.Client)
         self.assertEqual(Client.__module__, "dzgram")
-        self.assertEqual(dzgram.LAYER, 240)
+        self.assertEqual(dzgram.LAYER, 238)
         self.assertNotIn("pyrogram", sys.modules)
         self.assertFalse(hasattr(dzgram._native, "Transport"))
 

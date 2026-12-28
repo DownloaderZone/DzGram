@@ -110,7 +110,12 @@ class Queries:
         return next(iter(messages(self, result)), None)
 
     async def get_share_theme(self, chat_id):
-        return await self.invoke(F.messages.GetShareTheme(peer=await self.resolve_peer(chat_id)))
+        peer = await self.resolve_peer(chat_id)
+        if isinstance(peer, T.InputPeerChannel):
+            return (await self.invoke(F.channels.GetFullChannel(channel=channel(peer)))).full_chat.share_theme
+        if isinstance(peer, (T.InputPeerSelf, T.InputPeerUser)):
+            return (await self.invoke(F.users.GetFullUser(id=await user(self, chat_id)))).full_user.share_theme
+        raise ValueError("share themes require a user or channel")
 
     async def set_share_theme(self, chat_id, theme):
         return await self.invoke(F.messages.SetShareTheme(peer=await self.resolve_peer(chat_id),
@@ -118,17 +123,6 @@ class Queries:
 
     async def get_share_theme_backdrops(self, hash=0):
         return getattr(await self.invoke(F.messages.GetShareThemeBackdrops(hash=hash)), "backdrops", [])
-
-    async def get_stats_url(self, chat_id, params="", dark=False):
-        return (await self.invoke(F.messages.GetStatsURL(peer=await self.resolve_peer(chat_id),
-                                                         params=params, dark=dark))).url
-
-    async def get_web_view_result(self, chat_id, bot_id, query_id):
-        return await self.invoke(F.messages.GetWebViewResult(peer=await self.resolve_peer(chat_id),
-            bot=await user(self, bot_id), query_id=int(query_id)))
-
-    async def set_web_view_result(self, query_id, result):
-        return await self.invoke(F.messages.SetWebViewResult(query_id=int(query_id), result=await write(self, result)))
 
     async def get_chat_sponsored_messages(self, chat_id):
         return getattr(await self.invoke(F.messages.GetSponsoredMessages(
