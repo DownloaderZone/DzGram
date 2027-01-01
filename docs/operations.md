@@ -158,7 +158,9 @@ deletion was verified. This did not simulate a server-wide outage.
 For the two opt-in Linux tests below, privately set `DZ_STAGING_SESSION`
 to a dedicated existing user `.dzsession` path, `DZ_EXPECT_USER` to its
 numeric user ID and `TG_ID` to the application ID. Run one at a time.
-The first sends and deletes one temporary file in Saved Messages. The
+The first cuts the staging client's TCP connection during `get_me` and
+`is_authorized`, verifies recovery, then interrupts upload and download of
+one temporary file in Saved Messages and verifies deletion. The
 second reads up to 12 documents per channel across three public channels
 (170 MiB per channel plus one direct comparison). Set `DZ_CDN_POST` to a
 public `https://t.me/username/message_id` URL to test just that document

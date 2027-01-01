@@ -288,11 +288,33 @@ impl Client {
         self.shutdown(false).await
     }
     pub async fn log_out(&self) -> Result<()> {
-        let response = LoginQuery(self.invoke(&json!({"_":"auth.logOut"})).await?);
-        ensure!(
-            kind(&response.0) == "auth.loggedOut",
-            "logout was not confirmed"
-        );
+        let dc = self.home();
+        let query = json!({"_":"auth.logOut"});
+        let mut retried = false;
+        loop {
+            match self.rpc_at(dc, &query).await {
+                Ok(value) => {
+                    let response = LoginQuery(value);
+                    ensure!(
+                        kind(&response.0) == "auth.loggedOut",
+                        "logout was not confirmed"
+                    );
+                    break;
+                }
+                Err(e) if crate::wire::transient(&e) => {
+                    // A lost response may follow a successful logout. Retry only
+                    // once, on the original DC, after confirming it is still active.
+                    if !self.authorized_at(dc).await? {
+                        break;
+                    }
+                    if retried {
+                        return Err(e);
+                    }
+                    retried = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         self.shutdown(true).await
     }
     async fn shutdown(&self, discard: bool) -> Result<()> {
@@ -478,7 +500,7 @@ impl Client {
             };
             json!({"_":"users.getUsers","id":[input]})
         };
-        let result = self.invoke(&query).await?;
+        let result = self.sync_query(query).await?;
         let p = if id < 0 {
             &result["chats"][0]
         } else {
@@ -691,7 +713,10 @@ impl Client {
         Ok(result)
     }
     pub async fn is_authorized(&self) -> Result<bool> {
-        match self.invoke(&json!({"_":"updates.getState"})).await {
+        self.authorized_at(self.home()).await
+    }
+    async fn authorized_at(&self, dc: i32) -> Result<bool> {
+        match self.read_at(dc, json!({"_":"updates.getState"})).await {
             Ok(state) => {
                 self.0
                     .store
@@ -1030,16 +1055,19 @@ impl Client {
             .as_bool()
             .context("expected Telegram Bool")
     }
-    // Only retry read-only synchronization calls. A failed send may already
+    // Only retry read-only calls. A failed send may already
     // have been accepted by Telegram and must not be replayed here.
     async fn sync_query(&self, query: V) -> Result<V> {
+        self.read_at(self.home(), query).await
+    }
+    async fn read_at(&self, dc: i32, query: V) -> Result<V> {
         for delay in [1, 2, 4] {
-            match self.invoke(&query).await {
+            match self.rpc_at(dc, &query).await {
                 Err(e) if crate::wire::transient(&e) => self.wait_for_transfer(delay).await?,
                 result => return result,
             }
         }
-        self.invoke(&query).await
+        self.rpc_at(dc, &query).await
     }
     async fn recover(&self, inbox: &mut Inbox) -> Result<()> {
         let state = self.0.store.data.lock().unwrap().updates.clone();
@@ -1885,6 +1913,72 @@ mod tests {
         assert_eq!(app.wait_qr_login().await?, None);
         assert!(app.wait_qr_login().await.is_err());
         app.close().await
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ambiguous_logout_checks_authorization_before_retry() -> Result<()> {
+        for status in [
+            "logged_out",
+            "active",
+            "unreachable",
+            "revoked",
+            "still_active",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("session.dzsession");
+            let client = Client::open(1, "test".into(), Some(path.clone())).await?;
+            client.flush_session().await?;
+            let mut calls = 0;
+            let link = Link::fixture(move |q| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(kind(&q), "auth.logOut");
+                    bail!(Disconnected);
+                }
+                if calls == 3 && matches!(status, "active" | "still_active") {
+                    assert_eq!(kind(&q), "auth.logOut");
+                    if status == "still_active" {
+                        bail!(Disconnected);
+                    }
+                    return Ok(json!({"_":"auth.loggedOut"}));
+                }
+                assert_eq!(kind(&q), "updates.getState");
+                match status {
+                    "logged_out" => bail!(Rpc(401, "AUTH_KEY_UNREGISTERED".into())),
+                    "unreachable" => bail!(Disconnected),
+                    "revoked" => bail!(Rpc(401, "SESSION_REVOKED".into())),
+                    _ => Ok(
+                        json!({"_":"updates.state","pts":1,"qts":0,"date":1,"seq":1,"unread_count":0}),
+                    ),
+                }
+            });
+            client.0.links.lock().unwrap().insert(2, Arc::new(link));
+            let confirmed = matches!(status, "logged_out" | "active");
+            assert_eq!(client.log_out().await.is_ok(), confirmed, "{status}");
+            assert_eq!(client.is_closed(), confirmed);
+            client.close().await?;
+            assert_eq!(path.exists(), !confirmed);
+        }
+        Ok(())
+    }
+    #[tokio::test(start_paused = true)]
+    async fn health_reads_retry_disconnects_but_not_rpc_errors() -> Result<()> {
+        let client = Client::open(1, "test".into(), None).await?;
+        let mut calls = 0;
+        let link = Link::fixture(move |q| {
+            calls += 1;
+            match (kind(&q), calls) {
+                ("users.getUsers", 1) => bail!(Disconnected),
+                ("users.getUsers", 2) => bail!(Rpc(420, "FLOOD_WAIT_60".into())),
+                ("updates.getState", 3) => bail!(crate::TelegramError::Timeout("RPC")),
+                ("updates.getState", 4) => bail!(Rpc(401, "AUTH_KEY_UNREGISTERED".into())),
+                _ => bail!("unexpected retry"),
+            }
+        });
+        client.0.links.lock().unwrap().insert(2, Arc::new(link));
+        let error = client.get_me().await.err().unwrap();
+        assert_eq!(crate::wire::rpc(&error), Some((420, "FLOOD_WAIT_60")));
+        assert!(!client.is_authorized().await?);
+        client.close().await
     }
     #[tokio::test]
     async fn confirmed_logout_discards_session_and_releases_lock() -> Result<()> {

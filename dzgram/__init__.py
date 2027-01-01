@@ -32,7 +32,7 @@ def _install(*mixins):
 _install(Groups, Business, Chats, Accounts, Queries, Media, Stories, Interactive, Compat)
 
 NativeClient = Client
-__version__ = "3.0.0a19"
+__version__ = "3.0.0a20"
 __all__ = [
     "Client", "NativeClient", "Dialog", "FileId", "FileUniqueId", "Message",
     "User", "LAYER", "__version__", "types", "ContinuePropagation", "StopPropagation", "StopTransmission",

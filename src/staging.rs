@@ -13,27 +13,30 @@ pub static VERIFIED: AtomicU64 = AtomicU64::new(0);
 pub static REDIRECTS: AtomicU64 = AtomicU64::new(0);
 static CUT: AtomicU64 = AtomicU64::new(0);
 
-// Close only the socket carrying the selected in-flight file part.
+const GET_USERS: u64 = 0x0d91a548;
+const GET_STATE: u64 = 0xedd4882a;
+// Close only the socket carrying the selected in-flight request.
 pub fn interrupt(stream: &tokio::net::TcpStream, body: &[u8]) -> Result<()> {
-    if CUT.load(Relaxed) == 0 || body.len() < 20 {
+    if CUT.load(Relaxed) == 0 || body.len() < 4 {
         return Ok(());
     }
     let tag = u32::from_le_bytes(body[..4].try_into()?);
-    let part = match tag {
-        0xde7b673d => u32::from_le_bytes(body[12..16].try_into()?) as u64,
-        0xbe5335be => {
-            u64::from_le_bytes(body[body.len() - 12..body.len() - 4].try_into()?) / (1 << 20)
+    let selected = match u64::from(tag) {
+        GET_USERS | GET_STATE => true,
+        0xde7b673d if body.len() >= 20 => u32::from_le_bytes(body[12..16].try_into()?) == 12,
+        0xbe5335be if body.len() >= 20 => {
+            u64::from_le_bytes(body[body.len() - 12..body.len() - 4].try_into()?) / (1 << 20) == 12
         }
         _ => return Ok(()),
     };
-    if part == 12
+    if selected
         && CUT
             .compare_exchange(tag.into(), 0, Relaxed, Relaxed)
             .is_ok()
     {
         let socket = std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?);
         socket.shutdown(std::net::Shutdown::Both)?;
-        println!("Interrupted TCP after submitting part 12 ({tag:x})");
+        println!("Interrupted TCP after submitting selected request ({tag:x})");
     }
     Ok(())
 }
@@ -254,6 +257,19 @@ async fn live(public: bool) -> Result<()> {
         if public {
             cdn(&app, dir.path()).await
         } else {
+            CUT.store(GET_USERS, Relaxed);
+            ensure!(
+                app.get_me().await?.id().bot_api_dialog_id()
+                    == Some(std::env::var("DZ_EXPECT_USER")?.parse()?)
+                    && CUT.load(Relaxed) == 0,
+                "get_me interruption failed"
+            );
+            CUT.store(GET_STATE, Relaxed);
+            ensure!(
+                app.is_authorized().await? && CUT.load(Relaxed) == 0,
+                "authorization interruption failed"
+            );
+            println!("Health checks recovered");
             transfer(&app, dir.path()).await
         }
     }
