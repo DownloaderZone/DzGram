@@ -18,6 +18,8 @@ use tokio::{fs::File, io::AsyncWriteExt, time::timeout};
 use zeroize::Zeroizing;
 
 const BLOCK: usize = 1 << 20;
+// Bound origin round trips even if each reply supplies only a tiny valid range.
+const MAX_HASH_REQUESTS_PER_BLOCK: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 // Strict subset of PKCS#1: 2048-bit positive modulus and exponent 65537,
@@ -108,6 +110,32 @@ impl Hashes {
                 );
             }
             self.0.insert(offset, (len, hash));
+        }
+        Ok(())
+    }
+    fn add_requested(&mut self, offset: u64, items: &V) -> Result<()> {
+        self.add(items)?;
+        ensure!(self.0.contains_key(&offset), "missing requested CDN hash");
+        Ok(())
+    }
+    async fn verify_block<F: std::future::Future<Output = Result<V>>>(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        mut fetch: impl FnMut(u64) -> F,
+    ) -> Result<()> {
+        let mut checked = 0;
+        let mut remaining = MAX_HASH_REQUESTS_PER_BLOCK;
+        while checked < data.len() {
+            let pos = offset + checked as u64;
+            if !self.0.contains_key(&pos) {
+                remaining = remaining.checked_sub(1).context("CDN hash request limit")?;
+                let result = timeout(TIMEOUT, fetch(pos))
+                    .await
+                    .context("CDN hash request timeout")??;
+                self.add_requested(pos, &result)?;
+            }
+            checked += self.verify(pos, &data[checked..])?;
         }
         Ok(())
     }
@@ -279,20 +307,16 @@ impl Transfer<'_> {
                 }
             };
             decrypt(&mut data, &self.key, self.iv, offset)?;
-            let mut checked = 0;
-            while checked < data.len() {
-                let pos = offset + checked as u64;
-                if !hashes.0.contains_key(&pos) {
-                    let result = client
+            hashes
+                .verify_block(offset, &data, |pos| async move {
+                    client
                         .rpc_at(
                             origin,
                             &json!({"_":"upload.getCdnFileHashes","file_token":token,"offset":pos}),
                         )
-                        .await?;
-                    hashes.add(&result)?;
-                }
-                checked += hashes.verify(pos, &data[checked..])?;
-            }
+                        .await
+                })
+                .await?;
             file.write_all(&data).await?;
             offset += data.len() as u64;
         }
@@ -303,6 +327,27 @@ impl Transfer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn hash_fetch_budget_and_timeout() {
+        let mut hashes = Hashes::default();
+        let mut calls = 0;
+        let data = [42; MAX_HASH_REQUESTS_PER_BLOCK + 1];
+        let err = hashes
+            .verify_block(0, &data, |offset| {
+                calls += 1;
+                std::future::ready(Ok(json!([{"_":"fileHash","offset":offset,"limit":1,
+                "hash":binary(&sha256(&[&[42]]))}])))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(calls, MAX_HASH_REQUESTS_PER_BLOCK);
+        assert_eq!(err.to_string(), "CDN hash request limit");
+        let err = hashes
+            .verify_block(0, &data, |_| std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "CDN hash request timeout");
+    }
     #[tokio::test(start_paused = true)]
     async fn verified_blocks_survive_disconnect_and_reject_corruption() -> Result<()> {
         struct Fixture {
@@ -369,6 +414,9 @@ mod tests {
         assert!(hashes.verify(0, b"data").is_err());
         let range = |offset: i32| json!([{"_":"fileHash","offset":offset,"limit":4,"hash":binary(&[0;32])}]);
         hashes.add(&range(4))?;
+        assert!(hashes.add_requested(0, &range(4)).is_err());
+        assert!(hashes.add_requested(0, &json!([])).is_err());
+        hashes.add_requested(8, &range(8))?;
         assert!(hashes.add(&range(3)).is_err());
         assert!(hashes.add(&range(7)).is_err());
         assert!(hashes.verify(0, b"data").is_err());

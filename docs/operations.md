@@ -199,6 +199,12 @@ The bundled `num-prime` manifest requires patched `lru` 0.18.2 or later
 in the 0.18 series (RUSTSEC-2026-0253). No advisory is suppressed.
 Review upstream releases to retire this temporary dependency patch.
 
+Structured RPCs validate response constructors and nested vector elements
+against the requested method, including the inner method of generic wrappers.
+`invoke_raw` returns bytes and leaves response validation to the caller.
+CDN downloads allow up to 16 additional origin hash requests per block,
+each with a 60-second timeout. A missing range fails before writing the block.
+
 ### Package release
 
 Configure a protected `pypi` environment with required reviewers and a PyPI

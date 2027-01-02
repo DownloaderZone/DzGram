@@ -6,7 +6,8 @@ resolver = "3"
 
 [package]
 name = "dzgram"
-version = "3.0.0-alpha.20"
+publish = false
+version = "3.0.0-alpha.21"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 description = "Asynchronous Telegram MTProto client for DzGram"

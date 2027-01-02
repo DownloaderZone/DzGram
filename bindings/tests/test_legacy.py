@@ -28,6 +28,33 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.client.__dict__.update(invoke=invoke, resolve_peer=resolve)
 
+    async def test_sign_in_call_forms(self):
+        from unittest.mock import AsyncMock
+        login = AsyncMock(return_value=True)
+        me = AsyncMock(return_value=T.User(id=7))
+        self.client.__dict__.update(_sign_in=login, get_me=me)
+        self.assertTrue(await self.client.sign_in("12345"))
+        login.assert_awaited_once_with("12345")
+        me.assert_not_awaited()
+        self.assertEqual((await self.client.sign_in("+123", "challenge", "456")).id, 7)
+        login.assert_awaited_with("456", ("123", "challenge"))
+        login.return_value = False
+        self.assertFalse(await self.client.sign_in("+123", "challenge", "456"))
+        me.assert_awaited_once()
+        with self.assertRaises(ValueError):
+            await self.client.sign_in("+123", "challenge")
+
+    async def test_reaction_defaults(self):
+        await self.client.set_reaction(1, message_id=2)
+        default = self.requests[-1]
+        await self.client.set_reaction(1, message_id=2, reaction=[])
+        self.assertEqual(default.write(), self.requests[-1].write())
+        self.assertEqual(default.reaction, [])
+        await self.client.set_reaction(1, story_id=3)
+        self.assertIsInstance(self.requests[-1].reaction, T.ReactionEmpty)
+        with self.assertRaises(ValueError):
+            await self.client.set_reaction(1, message_id=2, story_id=3)
+
     async def test_mixed_community_dialogs(self):
         notify = T.PeerNotifySettings()
         community = T.Community(id=8, title="Community", photo=T.ChatPhotoEmpty(), date=1)

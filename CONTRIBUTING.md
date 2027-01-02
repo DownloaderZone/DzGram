@@ -1,6 +1,9 @@
 # Contributing
 
 Keep client behavior in `src/` and Python conversions in `bindings/src/`.
+The Rust crates are workspace-only while `num-prime` is patched locally.
+Keep `publish = false` on both manifests until a tested registry dependency
+is available. Verify Python distribution contents with `tools/check_artifacts.py`.
 Update `dzgram/_native.pyi` and `bindings/tests/` when the Python API changes.
 Keep `src/api.tl`, `src/tl.rs` and the layer tests in sync. The transport and
 key negotiation live in `src/wire.rs` and `src/auth.rs`.

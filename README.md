@@ -14,6 +14,10 @@ See [recovery and deployment](docs/operations.md) for failure handling and relea
 
 ## Rust
 
+Build from the repository checkout. Both Cargo packages are workspace-only
+while the patched `num-prime` dependency is vendored. Publishing to crates.io
+is disabled; distribution artifacts are Python wheels and source archives.
+
 Use current stable Rust. On Windows, use the MSVC toolchain with Visual Studio
 C++ Build Tools or the GNU toolchain with MinGW Binutils on `PATH`.
 
@@ -97,8 +101,9 @@ if status is False:
 
 See the [generated Python API](docs/python.md) for signatures and defaults.
 For a migration inventory, run `python tools/legacy_coverage.py` in a clone
-with the legacy `dev` commit `98d1e80` available. Add `--differences` for
-parameter names, kinds and defaults. `3.0.0a20` exposes **350 of 357 legacy
+with the legacy `dev` commit `98d1e80` available. Add `--check` to flag changes
+to the lists of removed methods and differing signatures, or `--differences` for
+parameter names, kinds and defaults. `3.0.0a21` exposes **350 of 357 legacy
 Client method names**. 340 parameter lists match exactly. For example,
 `sign_in(code)` and `sign_in(phone_number,
 phone_code_hash, phone_code)` both work after `send_code`. An exported

@@ -163,7 +163,7 @@ impl Socket {
             c.long()? == 0 && c.long()? & 1 == 1 && c.int()? as usize == c.rest().len(),
             "bad handshake envelope"
         );
-        decode(c.rest())
+        decode_reply(c.rest(), kind(&query))
     }
 }
 struct Connection {
@@ -358,10 +358,9 @@ impl Connection {
         )?;
         let request = encode(&json!({"_":"invokeWithLayer","layer":LAYER,"query":binary(&init)}))?;
         let response = conn.request(&request).await??;
+        let config = decode_reply(&response, "help.getConfig")?;
         if !media {
-            if let Ok(config) = decode(&response) {
-                *store.media_routes.lock().unwrap() = media_routes(&config);
-            }
+            *store.media_routes.lock().unwrap() = media_routes(&config);
             store.set_key(dc, &conn.auth, conn.salt)?;
         }
         Ok(conn)
@@ -454,7 +453,7 @@ impl Connection {
                 c.take(16)?;
                 self.salt = c.long()?;
             }
-            _ if name_for_id(tag).starts_with("update") => {
+            _ if is_update(tag) => {
                 ensure!(
                     !self.updates.is_closed(),
                     "unexpected update on isolated connection"

@@ -1,6 +1,7 @@
 [package]
 name = "dzgram-python"
-version = "3.0.0-alpha.20"
+publish = false
+version = "3.0.0-alpha.21"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 description = "Async Python bindings for the native DzGram client"

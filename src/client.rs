@@ -419,7 +419,8 @@ impl Client {
     }
     pub(crate) async fn rpc_at(&self, dc: i32, query: &V) -> Result<V> {
         let body = crate::tl::request(query)?;
-        let response = decode_reply(&self.link(dc)?.invoke(body).await?, kind(query))?;
+        let method = reply_method(kind(query), &body)?;
+        let response = decode_reply(&self.link(dc)?.invoke(body).await?, method)?;
         self.remember(&response);
         Ok(response)
     }
@@ -2228,15 +2229,17 @@ mod tests {
                 bail!(Disconnected)
             }
             if calls == 4 {
-                return Ok(json!({"_":"boolTrue"}));
+                return Ok(
+                    json!({"_":"updates.state","pts":1,"qts":0,"date":1,"seq":1,"unread_count":0}),
+                );
             }
             bail!("401 SESSION_REVOKED")
         });
         client.0.links.lock().unwrap().insert(2, Arc::new(link));
         let start = tokio::time::Instant::now();
         assert_eq!(
-            client.sync_query(json!({"_":"updates.getState"})).await?,
-            true
+            client.sync_query(json!({"_":"updates.getState"})).await?["pts"],
+            1
         );
         assert_eq!(start.elapsed().as_secs(), 7);
         let err = client

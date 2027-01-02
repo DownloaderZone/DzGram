@@ -8,6 +8,11 @@ from pathlib import Path
 
 BASE = "98d1e804ff49c29e39645691fc1f44a4b1129155"
 ROOT = Path(__file__).resolve().parents[1]
+REMOVED = {"get_sim_bind_state", "report_sim_state", "import_card", "get_stats_url",
+           "get_web_view_result", "set_web_view_result", "request_recurring_payment"}
+DIFFERENCES = {"check_username", "download_media", "forward_message", "get_forum_topics",
+               "invoke", "send_cached_media", "send_message", "set_chat_direct_messages_group",
+               "set_reaction", "sign_in"}
 
 
 def methods(cls):
@@ -62,6 +67,7 @@ def legacy():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--differences", action="store_true", help="show mismatched parameters")
+    parser.add_argument("--check", action="store_true", help="check the reviewed lists of removals and signature differences")
     args = parser.parse_args()
     stub = ast.parse((ROOT / "dzgram/_native.pyi").read_text(encoding="utf-8"))
     current = methods(next(c for c in stub.body if isinstance(c, ast.ClassDef) and c.name == "Client"))
@@ -75,6 +81,10 @@ def main():
     print(f"Legacy public mixin methods: {len(effective)}; matching names: {len(shared)}")
     print(f"Matching parameter names, kinds and defaults: {len(shared - different)}")
     print("Annotations, iteration, return types and behavior require separate checks.")
+    if args.check:
+        changed = ((effective.keys() - shared) ^ REMOVED) | (different ^ DIFFERENCES)
+        if changed:
+            raise SystemExit("Review changed compatibility entries: " + ", ".join(sorted(changed)))
     if args.differences:
         for name in sorted(different):
             print(name, "legacy:", ascii(signature(effective[name])), "native:", ascii(signature(current[name])))

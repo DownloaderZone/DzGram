@@ -13,6 +13,7 @@ struct Field {
 }
 struct Def {
     name: &'static str,
+    function: bool,
     result: &'static str,
     fields: Vec<Field>,
 }
@@ -23,10 +24,16 @@ struct Schema {
 }
 static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     let mut schema = Schema::default();
+    let mut function = false;
     for line in include_str!("api.tl")
         .lines()
         .chain(include_str!("auth_key.tl").lines())
     {
+        match line.trim() {
+            "---functions---" => function = true,
+            "---types---" => function = false,
+            _ => {}
+        }
         let Some((left, result)) = line.trim().split_once(" = ") else {
             continue;
         };
@@ -53,6 +60,7 @@ static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
             id,
             Def {
                 name,
+                function,
                 fields,
                 result: result.trim_end_matches(';'),
             },
@@ -62,6 +70,12 @@ static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
 });
 pub fn name_for_id(id: u32) -> &'static str {
     SCHEMA.defs.get(&id).map_or("(unknown)", |d| d.name)
+}
+pub(crate) fn is_update(id: u32) -> bool {
+    SCHEMA
+        .defs
+        .get(&id)
+        .is_some_and(|def| !def.function && matches!(def.result, "Updates" | "Update"))
 }
 pub fn binary(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
@@ -144,15 +158,14 @@ impl<'a> Cursor<'a> {
             _ => {
                 let id = self.int()? as u32;
                 if id == VECTOR {
+                    let item = ty.strip_prefix("Vector<").and_then(|s| s.strip_suffix('>'));
+                    ensure!(ty.is_empty() || item.is_some(), "expected {ty}, got vector");
                     let count = self.int()? as usize;
                     ensure!(
                         count <= 100_000 && count <= self.rest().len() / 4,
                         "invalid vector length"
                     );
-                    let item = ty
-                        .strip_prefix("Vector<")
-                        .and_then(|s| s.strip_suffix('>'))
-                        .unwrap_or("");
+                    let item = item.unwrap_or("");
                     let mut items = Vec::new();
                     for _ in 0..count {
                         items.push(self.read(item, depth + 1)?);
@@ -163,6 +176,13 @@ impl<'a> Cursor<'a> {
                     .defs
                     .get(&id)
                     .with_context(|| format!("unknown TL constructor {id:#x}"))?;
+                ensure!(
+                    ty.is_empty()
+                        || (ty == "!X" && def.function)
+                        || (!def.function && def.result == ty),
+                    "expected {ty}, got {}",
+                    def.name
+                );
                 if matches!(def.name, "boolTrue" | "boolFalse") {
                     return Ok(V::Bool(def.name == "boolTrue"));
                 }
@@ -191,12 +211,31 @@ impl<'a> Cursor<'a> {
 pub fn decode(data: &[u8]) -> Result<V> {
     decode_as(data, "")
 }
-pub(crate) fn decode_reply(data: &[u8], method: &str) -> Result<V> {
-    let result = SCHEMA
+fn function(method: &str) -> Result<&'static Def> {
+    SCHEMA
         .ids
         .get(method)
-        .map(|id| SCHEMA.defs[id].result)
-        .unwrap_or("");
+        .map(|id| &SCHEMA.defs[id])
+        .filter(|def| def.function)
+        .context("expected a TL function")
+}
+// Generic wrappers inherit the result of the innermost serialized query.
+// Resolve before dispatch so an invalid wrapper never sends a mutation.
+pub(crate) fn reply_method(method: &str, body: &[u8]) -> Result<&'static str> {
+    let mut def = function(method)?;
+    if def.result == "X" {
+        let request = decode_as(body, "!X")?;
+        let mut inner = &request;
+        while def.result == "X" {
+            inner = &inner["query"];
+            def = function(kind(inner))?;
+        }
+    }
+    Ok(def.name)
+}
+pub(crate) fn decode_reply(data: &[u8], method: &str) -> Result<V> {
+    let result = function(method)?.result;
+    ensure!(result != "X", "unresolved TL result");
     decode_as(data, result)
 }
 fn decode_as(data: &[u8], ty: &str) -> Result<V> {
@@ -214,6 +253,60 @@ pub fn request(value: &V) -> Result<Vec<u8>> {
 /// The API schema used by both the wire codec and the Python raw constructors.
 pub fn api_schema() -> &'static str {
     include_str!("api.tl")
+}
+#[test]
+fn update_dispatch_uses_schema_types() {
+    for name in [
+        "updates",
+        "updateShort",
+        "updateNewMessage",
+        "updatesTooLong",
+    ] {
+        assert!(is_update(SCHEMA.ids[name]));
+    }
+    for name in [
+        "updates.state",
+        "updates.getState",
+        "updates.difference",
+        "messages.sendMessage",
+    ] {
+        assert!(!is_update(SCHEMA.ids[name]));
+    }
+}
+#[test]
+fn wrapped_reply_contract() -> Result<()> {
+    let inner = request(&json!({"_":"contacts.getContactIDs","hash":0}))?;
+    let nested = request(&json!({"_":"invokeWithoutUpdates","query":binary(&inner)}))?;
+    let body = request(&json!({"_":"invokeWithLayer","layer":LAYER,"query":binary(&nested)}))?;
+    let method = reply_method("invokeWithLayer", &body)?;
+    assert_eq!(method, "contacts.getContactIDs");
+    assert!(decode_reply(&encode(&json!({"_":"boolTrue"}))?, method).is_err());
+    assert!(reply_method("boolTrue", &[]).is_err());
+    assert!(reply_method("invokeWithLayer", &body[..body.len() - 1]).is_err());
+    Ok(())
+}
+#[test]
+fn reject_wrong_reply_types() -> Result<()> {
+    let yes = encode(&json!({"_":"boolTrue"}))?;
+    let user = encode(&json!({"_":"userEmpty","id":7}))?;
+    let vector = [
+        VECTOR.to_le_bytes().to_vec(),
+        1u32.to_le_bytes().to_vec(),
+        user.clone(),
+    ]
+    .concat();
+    assert_eq!(decode_reply(&yes, "auth.resetAuthorizations")?, true);
+    assert_eq!(decode_reply(&vector, "users.getUsers")?[0]["id"], 7);
+    assert!(decode_reply(&yes, "updates.getState").is_err());
+    assert!(decode_reply(&user, "auth.resetAuthorizations").is_err());
+    assert!(decode_reply(&vector, "updates.getState").is_err());
+    assert!(decode_reply(&user, "users.getUsers").is_err());
+    assert!(decode_reply(&vector, "account.getAllSecureValues").is_err());
+    let method = request(&json!({"_":"auth.resetAuthorizations"}))?;
+    assert!(decode_reply(&method, "auth.resetAuthorizations").is_err());
+    let nested = encode(&json!({"_":"updateUserStatus","user_id":7,"status":{"_":"boolTrue"}}))?;
+    assert!(decode(&nested).is_err());
+    Ok(())
 }
 #[test]
 fn typed_vector_reply() -> Result<()> {

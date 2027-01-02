@@ -17,7 +17,7 @@ def check(archive):
         if path.is_absolute() or ".." in path.parts or any(
             part.startswith(".env") or ".dzsession" in part or ".session" in part
             or part.endswith((".pem", ".key", ".pyc", ".log"))
-            or part in {"security_review.md", "__pycache__", ".git"}
+            or part in {"security_review.md", "final_production_review.md", "__pycache__", ".git"}
             for part in path.parts
         ):
             raise SystemExit(f"{archive.name}: unexpected private or generated file")
